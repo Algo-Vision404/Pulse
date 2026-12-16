@@ -9,6 +9,6 @@ This document tracks the evolving architecture of Pulse across implementation ph
 3. **At-Least-Once Delivery**: Unacknowledged samples remain on disk until Prometheus returns HTTP 2xx. Duplicate delivery is possible on crash/retry after server ingest and is documented in detail in Phase 4–5.
 4. **Explicit Context Propagation**: All collection, I/O, and network operations accept `context.Context` for cancellation and deadlines.
 
-## Phase 2 State
+## Phase 3 State
 
-In Phase 2, the pipeline connects `internal/config` -> `internal/collector` (CPU collector) -> structured log output in `cmd/agent`, validating the core `Collector` interface and `Sample` data model before adding more collectors and downstream storage/transport.
+In Phase 3, `internal/collector` provides independent `CPUCollector`, `MemoryCollector`, `DiskCollector`, and `NetworkCollector` implementations. `CollectAll` executes collectors concurrently using per-goroutine result slots (`sync.WaitGroup` + `recover()`) so there is no shared-slice lock contention and a failure or panic in one collector cannot affect sibling collectors.

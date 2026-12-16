@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -37,6 +39,9 @@ func runMain() error {
 
 	collectors := []collector.Collector{
 		collector.NewCPUCollector(cfg.HostID, defaultCPUSampleWindow),
+		collector.NewMemoryCollector(cfg.HostID),
+		collector.NewDiskCollector(cfg.HostID, logger),
+		collector.NewNetworkCollector(cfg.HostID),
 	}
 
 	return runAgent(ctx, cfg, collectors, logger)
@@ -87,7 +92,7 @@ func collectAndLog(
 			slog.String("metric", s.Name),
 			slog.String("type", string(s.Type)),
 			slog.Float64("value", s.Value),
-			slog.String("host", s.Labels["host"]),
+			slog.String("labels", formatLabels(s.Labels)),
 			slog.Time("timestamp", s.Timestamp),
 		)
 	}
@@ -98,4 +103,21 @@ func collectAndLog(
 			slog.Int("failures", failures),
 		)
 	}
+}
+
+func formatLabels(labels map[string]string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%s", k, labels[k]))
+	}
+	return strings.Join(parts, ",")
 }

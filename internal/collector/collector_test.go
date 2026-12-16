@@ -13,20 +13,32 @@ type stubCollector struct {
 	name    string
 	samples []Sample
 	err     error
+	delay   time.Duration
+	panicV  any
 }
 
 func (s *stubCollector) Name() string {
 	return s.name
 }
 
-func (s *stubCollector) Collect(context.Context) ([]Sample, error) {
+func (s *stubCollector) Collect(ctx context.Context) ([]Sample, error) {
+	if s.panicV != nil {
+		panic(s.panicV)
+	}
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
 	return s.samples, nil
 }
 
-func TestCollectAllIsolatesFailures(t *testing.T) {
+func TestCollectAllIsolatesFailuresAndPanics(t *testing.T) {
 	now := time.Now().UTC()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -34,6 +46,10 @@ func TestCollectAllIsolatesFailures(t *testing.T) {
 		&stubCollector{
 			name: "failing",
 			err:  errors.New("disk read failed"),
+		},
+		&stubCollector{
+			name:   "panicking",
+			panicV: "unexpected nil pointer",
 		},
 		&stubCollector{
 			name: "healthy",
@@ -44,13 +60,55 @@ func TestCollectAllIsolatesFailures(t *testing.T) {
 	}
 
 	samples, failures := CollectAll(context.Background(), collectors, logger)
-	if failures != 1 {
-		t.Errorf("failures = %d, want 1", failures)
+	if failures != 2 {
+		t.Errorf("failures = %d, want 2", failures)
 	}
 	if len(samples) != 1 {
 		t.Fatalf("len(samples) = %d, want 1", len(samples))
 	}
 	if samples[0].Value != 25.0 {
 		t.Errorf("samples[0].Value = %v, want 25.0", samples[0].Value)
+	}
+}
+
+func TestCollectAllRunsConcurrently(t *testing.T) {
+	now := time.Now().UTC()
+	collectors := []Collector{
+		&stubCollector{
+			name:    "c1",
+			delay:   60 * time.Millisecond,
+			samples: []Sample{NewSample("m1", MetricGauge, 1, now, "h", nil)},
+		},
+		&stubCollector{
+			name:    "c2",
+			delay:   60 * time.Millisecond,
+			samples: []Sample{NewSample("m2", MetricGauge, 2, now, "h", nil)},
+		},
+		&stubCollector{
+			name:    "c3",
+			delay:   60 * time.Millisecond,
+			samples: []Sample{NewSample("m3", MetricGauge, 3, now, "h", nil)},
+		},
+	}
+
+	start := time.Now()
+	samples, failures := CollectAll(context.Background(), collectors, nil)
+	elapsed := time.Since(start)
+
+	if failures != 0 {
+		t.Fatalf("failures = %d, want 0", failures)
+	}
+	if len(samples) != 3 {
+		t.Fatalf("len(samples) = %d, want 3", len(samples))
+	}
+	// Sequential execution would take >= 180ms; concurrent execution should finish well under 150ms.
+	if elapsed >= 150*time.Millisecond {
+		t.Errorf("CollectAll took %s, expected concurrent execution < 150ms", elapsed)
+	}
+	// Verify deterministic ordering by collector slice index.
+	for i, wantName := range []string{"m1", "m2", "m3"} {
+		if samples[i].Name != wantName {
+			t.Errorf("samples[%d].Name = %q, want %q", i, samples[i].Name, wantName)
+		}
 	}
 }

@@ -2,7 +2,7 @@
 
 **Pulse** is a lightweight, fault-tolerant Linux host observability agent written in Go. It collects system metrics, persists samples to a segmented disk spool before transmission, and delivers them to Prometheus using the **Prometheus Remote Write 1.0** protocol (Protobuf + Snappy).
 
-> **Project Status:** Phase 1 (Project Foundation) & Phase 2 (CPU Collection Vertical Slice)
+> **Project Status:** Phase 3 (CPU, Memory, Disk, and Network Collectors)
 
 ## Architecture
 
@@ -24,11 +24,16 @@
 - **Remote Write Sender (`internal/sender`)**: *(Upcoming — Phase 4)* Prometheus Remote Write 1.0 client with Snappy compression and jittered exponential backoff.
 - **Configuration (`internal/config`)**: Environment-based configuration with sensible defaults.
 
-## Current Capabilities (Phase 1–2)
+## Current Capabilities (Phase 1–3)
 
 - Structured logging via Go's standard `log/slog`.
 - Graceful shutdown on `SIGINT` / `SIGTERM` using context cancellation.
-- CPU utilization collector (`pulse_cpu_utilization_percent`) using `github.com/shirou/gopsutil/v4/cpu`, sampled every 10 seconds (configurable) with `host` label and UTC timestamps.
+- Concurrent, fault-isolated collector execution (`CollectAll` runs each collector in its own goroutine with panic recovery and independent error handling).
+- Host metrics collected every 10 seconds (configurable) with `host` label and UTC timestamps:
+  - **CPU**: `pulse_cpu_utilization_percent` (gauge)
+  - **Memory**: `pulse_memory_total_bytes`, `pulse_memory_used_bytes`, `pulse_memory_available_bytes`, `pulse_memory_utilization_percent` (gauges)
+  - **Disk** (per physical mountpoint): `pulse_disk_total_bytes`, `pulse_disk_used_bytes`, `pulse_disk_available_bytes`, `pulse_disk_utilization_percent` (gauges, labeled with `mountpoint` and `device`)
+  - **Network** (per interface): `pulse_network_receive_bytes_total`, `pulse_network_transmit_bytes_total` (counters, labeled with `interface`)
 
 ## Quick Start
 
