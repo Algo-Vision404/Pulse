@@ -17,13 +17,17 @@ import (
 	"github.com/kop/pulse/internal/collector"
 	"github.com/kop/pulse/internal/config"
 	"github.com/kop/pulse/internal/sender"
+	"github.com/kop/pulse/internal/spool"
 	"github.com/kop/pulse/internal/telemetry"
 )
 
-func TestRunAgentEndToEndWithMockPrometheus(t *testing.T) {
-	var receivedSamples atomic.Int64
-
-	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func newMockPromServer(t *testing.T, healthy *atomic.Bool, receivedSamples *atomic.Int64) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !healthy.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Errorf("read remote write body: %v", err)
@@ -47,9 +51,28 @@ func TestRunAgentEndToEndWithMockPrometheus(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
+}
+
+func TestRunAgentEndToEndWithMockPrometheus(t *testing.T) {
+	var healthy atomic.Bool
+	healthy.Store(true)
+	var receivedSamples atomic.Int64
+
+	promSrv := newMockPromServer(t, &healthy, &receivedSamples)
 	defer promSrv.Close()
 
 	metrics := telemetry.NewMetrics()
+	sp, err := spool.Open(spool.Options{
+		Dir:         t.TempDir(),
+		MaxBytes:    10 * 1024 * 1024,
+		DisableSync: true,
+		Metrics:     metrics,
+	})
+	if err != nil {
+		t.Fatalf("spool.Open: %v", err)
+	}
+	defer sp.Close()
+
 	rwSender, err := sender.NewRemoteWriteSender(sender.Options{
 		Endpoint:       promSrv.URL,
 		Timeout:        2 * time.Second,
@@ -63,10 +86,11 @@ func TestRunAgentEndToEndWithMockPrometheus(t *testing.T) {
 	}
 
 	cfg := config.Config{
-		HostID:             "test-host",
-		CollectionInterval: 5 * time.Second,
-		InternalListenAddr: "127.0.0.1:0",
-		RemoteWriteURL:     promSrv.URL,
+		HostID:              "test-host",
+		CollectionInterval:  5 * time.Second,
+		InternalListenAddr:  "127.0.0.1:0",
+		RemoteWriteURL:      promSrv.URL,
+		RetryInitialBackoff: 10 * time.Millisecond,
 	}
 
 	collectors := []collector.Collector{
@@ -80,7 +104,7 @@ func TestRunAgentEndToEndWithMockPrometheus(t *testing.T) {
 	errCh := make(chan error, 1)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	go func() {
-		errCh <- runAgent(ctx, cfg, collectors, rwSender, metrics, logger)
+		errCh <- runAgent(ctx, cfg, collectors, sp, rwSender, metrics, logger)
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -99,13 +123,142 @@ func TestRunAgentEndToEndWithMockPrometheus(t *testing.T) {
 	if receivedSamples.Load() < 5 {
 		t.Errorf("expected at least 5 delivered samples (CPU+Memory), got %d", receivedSamples.Load())
 	}
-	if sent := testutil.ToFloat64(metrics.SamplesSent); sent < 5 {
-		t.Errorf("SamplesSent = %v, want >= 5", sent)
+	if persisted := testutil.ToFloat64(metrics.SamplesPersisted); persisted < 5 {
+		t.Errorf("SamplesPersisted = %v, want >= 5", persisted)
 	}
-	if collected := testutil.ToFloat64(metrics.SamplesCollected); collected != testutil.ToFloat64(metrics.SamplesSent) {
-		t.Errorf("SamplesCollected (%v) != SamplesSent (%v)", collected, testutil.ToFloat64(metrics.SamplesSent))
+	if sent := testutil.ToFloat64(metrics.SamplesSent); sent != testutil.ToFloat64(metrics.SamplesPersisted) {
+		t.Errorf("SamplesSent (%v) != SamplesPersisted (%v)", sent, testutil.ToFloat64(metrics.SamplesPersisted))
 	}
 	if up := testutil.ToFloat64(metrics.AgentUp); up != 0 {
 		t.Errorf("AgentUp after shutdown = %v, want 0", up)
+	}
+}
+
+func TestRunAgentBuffersDuringOutageSurvivesRestartAndReplays(t *testing.T) {
+	var healthy atomic.Bool
+	healthy.Store(false) // Prometheus starts DOWN
+	var receivedSamples atomic.Int64
+
+	promSrv := newMockPromServer(t, &healthy, &receivedSamples)
+	defer promSrv.Close()
+
+	spoolDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Run #1: Prometheus is down; Pulse must persist samples to disk without blocking collection.
+	m1 := telemetry.NewMetrics()
+	sp1, err := spool.Open(spool.Options{
+		Dir:         spoolDir,
+		MaxBytes:    10 * 1024 * 1024,
+		DisableSync: true,
+		Metrics:     m1,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("spool.Open(1): %v", err)
+	}
+
+	s1, err := sender.NewRemoteWriteSender(sender.Options{
+		Endpoint:       promSrv.URL,
+		Timeout:        500 * time.Millisecond,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     20 * time.Millisecond,
+		MaxAttempts:    1,
+		Metrics:        m1,
+	})
+	if err != nil {
+		t.Fatalf("sender(1): %v", err)
+	}
+
+	cfg := config.Config{
+		HostID:              "test-host",
+		CollectionInterval:  80 * time.Millisecond,
+		InternalListenAddr:  "127.0.0.1:0",
+		RemoteWriteURL:      promSrv.URL,
+		SpoolDir:            spoolDir,
+		SpoolMaxBytes:       10 * 1024 * 1024,
+		RetryInitialBackoff: 20 * time.Millisecond,
+	}
+
+	collectors := []collector.Collector{
+		collector.NewMemoryCollector("test-host"),
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	go func() {
+		errCh1 <- runAgent(ctx1, cfg, collectors, sp1, s1, m1, logger)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if testutil.ToFloat64(m1.SamplesPersisted) >= 8 { // >= 2 cycles of 4 memory metrics
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel1()
+	if err := <-errCh1; err != nil {
+		t.Fatalf("runAgent(1): %v", err)
+	}
+	_ = sp1.Close()
+
+	persistedDuringOutage := int64(testutil.ToFloat64(m1.SamplesPersisted))
+	if persistedDuringOutage < 8 {
+		t.Fatalf("expected >= 8 persisted samples during outage, got %d", persistedDuringOutage)
+	}
+	if receivedSamples.Load() != 0 {
+		t.Fatalf("expected 0 samples received while Prometheus down, got %d", receivedSamples.Load())
+	}
+
+	// Run #2: Prometheus recovers and agent restarts against the same spool directory.
+	healthy.Store(true)
+	m2 := telemetry.NewMetrics()
+	sp2, err := spool.Open(spool.Options{
+		Dir:         spoolDir,
+		MaxBytes:    10 * 1024 * 1024,
+		DisableSync: true,
+		Metrics:     m2,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("spool.Open(2): %v", err)
+	}
+	defer sp2.Close()
+
+	s2, err := sender.NewRemoteWriteSender(sender.Options{
+		Endpoint:       promSrv.URL,
+		Timeout:        2 * time.Second,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+		MaxAttempts:    3,
+		Metrics:        m2,
+	})
+	if err != nil {
+		t.Fatalf("sender(2): %v", err)
+	}
+
+	cfg.CollectionInterval = 5 * time.Second // 1 new cycle + replay of all buffered batches
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh2 := make(chan error, 1)
+	go func() {
+		errCh2 <- runAgent(ctx2, cfg, collectors, sp2, s2, m2, logger)
+	}()
+
+	wantMinimum := persistedDuringOutage + 4
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if receivedSamples.Load() >= wantMinimum {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel2()
+	if err := <-errCh2; err != nil {
+		t.Fatalf("runAgent(2): %v", err)
+	}
+
+	if got := receivedSamples.Load(); got < wantMinimum {
+		t.Errorf("replayed + new received samples = %d, want >= %d", got, wantMinimum)
 	}
 }

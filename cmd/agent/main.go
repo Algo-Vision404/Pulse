@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"github.com/kop/pulse/internal/collector"
 	"github.com/kop/pulse/internal/config"
 	"github.com/kop/pulse/internal/sender"
+	"github.com/kop/pulse/internal/spool"
 	"github.com/kop/pulse/internal/telemetry"
 )
 
@@ -43,6 +45,21 @@ func runMain() error {
 	defer stop()
 
 	metrics := telemetry.NewMetrics()
+	diskSpool, err := spool.Open(spool.Options{
+		Dir:      cfg.SpoolDir,
+		MaxBytes: cfg.SpoolMaxBytes,
+		Metrics:  metrics,
+		Logger:   logger,
+	})
+	if err != nil {
+		return fmt.Errorf("open disk spool: %w", err)
+	}
+	defer func() {
+		if closeErr := diskSpool.Close(); closeErr != nil {
+			logger.Error("failed to close disk spool", slog.Any("error", closeErr))
+		}
+	}()
+
 	rwSender, err := sender.NewRemoteWriteSender(sender.Options{
 		Endpoint:       cfg.RemoteWriteURL,
 		Timeout:        cfg.RemoteWriteTimeout,
@@ -63,13 +80,14 @@ func runMain() error {
 		collector.NewNetworkCollector(cfg.HostID),
 	}
 
-	return runAgent(ctx, cfg, collectors, rwSender, metrics, logger)
+	return runAgent(ctx, cfg, collectors, diskSpool, rwSender, metrics, logger)
 }
 
 func runAgent(
 	ctx context.Context,
 	cfg config.Config,
 	collectors []collector.Collector,
+	sp *spool.DiskSpool,
 	rwSender sender.Sender,
 	metrics *telemetry.Metrics,
 	logger *slog.Logger,
@@ -79,6 +97,7 @@ func runAgent(
 
 	var wg sync.WaitGroup
 	var serverErr error
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -89,15 +108,23 @@ func runAgent(
 		}
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runDeliveryLoop(agentCtx, sp, rwSender, cfg.RetryInitialBackoff, logger)
+	}()
+
 	logger.Info("starting pulse agent",
 		slog.String("host", cfg.HostID),
 		slog.Duration("collection_interval", cfg.CollectionInterval),
 		slog.String("remote_write_url", cfg.RemoteWriteURL),
+		slog.String("spool_dir", cfg.SpoolDir),
+		slog.Int64("spool_max_bytes", cfg.SpoolMaxBytes),
 		slog.String("internal_listen_addr", cfg.InternalListenAddr),
 		slog.Int("collectors", len(collectors)),
 	)
 
-	collectAndSend(agentCtx, cfg.CollectionInterval, collectors, rwSender, metrics, logger)
+	collectAndPersist(agentCtx, cfg.CollectionInterval, collectors, sp, metrics, logger)
 
 	ticker := time.NewTicker(cfg.CollectionInterval)
 	defer ticker.Stop()
@@ -113,26 +140,25 @@ func runAgent(
 			logger.Info("shutting down pulse agent", slog.String("reason", agentCtx.Err().Error()))
 			return nil
 		case <-ticker.C:
-			collectAndSend(agentCtx, cfg.CollectionInterval, collectors, rwSender, metrics, logger)
+			collectAndPersist(agentCtx, cfg.CollectionInterval, collectors, sp, metrics, logger)
 		}
 	}
 }
 
-func collectAndSend(
+func collectAndPersist(
 	ctx context.Context,
 	collectionInterval time.Duration,
 	collectors []collector.Collector,
-	rwSender sender.Sender,
+	sp *spool.DiskSpool,
 	metrics *telemetry.Metrics,
 	logger *slog.Logger,
 ) {
 	metrics.RecordHeartbeat(time.Now().UTC())
 
-	// Bound each cycle so a stalled collector or slow remote endpoint cannot overlap ticks.
-	cycleCtx, cancel := context.WithTimeout(ctx, collectionInterval)
+	collectCtx, cancel := context.WithTimeout(ctx, collectionInterval)
 	defer cancel()
 
-	samples, failures := collector.CollectAll(cycleCtx, collectors, logger)
+	samples, failures := collector.CollectAll(collectCtx, collectors, logger)
 	if len(samples) > 0 {
 		metrics.SamplesCollected.Add(float64(len(samples)))
 	}
@@ -144,16 +170,76 @@ func collectAndSend(
 		return
 	}
 
-	if err := rwSender.Send(cycleCtx, samples); err != nil {
-		logger.Warn("failed to deliver sample batch",
+	if err := sp.Append(samples); err != nil {
+		logger.Error("failed to persist samples to disk spool",
 			slog.Int("samples", len(samples)),
 			slog.Any("error", err),
 		)
 		return
 	}
 
-	logger.Debug("delivered sample batch",
+	logger.Debug("persisted sample batch to disk spool",
 		slog.Int("samples", len(samples)),
 		slog.Int("collector_failures", len(failures)),
 	)
+}
+
+func runDeliveryLoop(
+	ctx context.Context,
+	sp *spool.DiskSpool,
+	rwSender sender.Sender,
+	idleRetryPause time.Duration,
+	logger *slog.Logger,
+) {
+	if idleRetryPause <= 0 {
+		idleRetryPause = time.Second
+	}
+
+	for {
+		batch, err := sp.ReadNext(ctx)
+		if err != nil {
+			return
+		}
+
+		sendErr := rwSender.Send(ctx, batch.Samples)
+		if sendErr == nil {
+			if ackErr := sp.Ack(batch); ackErr != nil && logger != nil {
+				logger.Error("failed to acknowledge delivered spool batch", slog.Any("error", ackErr))
+			}
+			continue
+		}
+
+		if errors.Is(sendErr, sender.ErrPermanent) {
+			if logger != nil {
+				logger.Error("retiring permanently rejected batch from spool",
+					slog.Int("samples", len(batch.Samples)),
+					slog.Any("error", sendErr),
+				)
+			}
+			if ackErr := sp.Ack(batch); ackErr != nil && logger != nil {
+				logger.Error("failed to retire rejected spool batch", slog.Any("error", ackErr))
+			}
+			continue
+		}
+
+		if ctx.Err() != nil {
+			return
+		}
+
+		if logger != nil {
+			logger.Warn("remote write unavailable; retaining batch in spool",
+				slog.Int("samples", len(batch.Samples)),
+				slog.Duration("retry_pause", idleRetryPause),
+				slog.Any("error", sendErr),
+			)
+		}
+
+		timer := time.NewTimer(idleRetryPause)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }
