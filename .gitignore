@@ -1,0 +1,34 @@
+# Binaries and build artifacts
+/bin/
+/dist/
+pulse
+pulse.exe
+*.exe
+*.test
+*.out
+
+# Coverage and profiling artifacts
+coverage.out
+coverage.html
+*.prof
+cpu.pprof
+mem.pprof
+
+# Local runtime state / disk spool data
+/data/
+/spool/
+*.spool
+*.wal
+*.seg
+
+# Environment and secrets
+.env
+.env.local
+*.local.yml
+*.local.yaml
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
