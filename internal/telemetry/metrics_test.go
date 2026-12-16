@@ -19,6 +19,7 @@ func TestMetricsExposeAllRequiredSeries(t *testing.T) {
 	m.SamplesDropped.Add(1)
 	m.SendRetries.Add(3)
 	m.SpoolBytes.Set(4096)
+	m.SpoolMaxBytes.Set(1048576)
 	m.CollectorFailures.WithLabelValues("disk").Inc()
 	m.RecordHeartbeat(time.Unix(1700000000, 0).UTC())
 
@@ -39,6 +40,7 @@ func TestMetricsExposeAllRequiredSeries(t *testing.T) {
 		"pulse_agent_samples_dropped_total 1",
 		"pulse_agent_send_retries_total 3",
 		"pulse_agent_spool_bytes 4096",
+		"pulse_agent_spool_max_bytes 1.048576e+06",
 		`pulse_agent_collector_failures_total{collector="disk"} 1`,
 		"pulse_agent_heartbeat_timestamp_seconds 1.7e+09",
 		"pulse_agent_up 1",

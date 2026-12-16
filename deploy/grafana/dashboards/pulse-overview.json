@@ -1,0 +1,364 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "title": "Host Telemetry",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
+      "id": 1,
+      "targets": [
+        {
+          "expr": "pulse_cpu_utilization_percent",
+          "legendFormat": "{{host}}",
+          "refId": "A"
+        }
+      ],
+      "title": "CPU Utilization (%)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
+      "id": 2,
+      "targets": [
+        {
+          "expr": "pulse_memory_utilization_percent",
+          "legendFormat": "{{host}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Memory Utilization (%)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 9 },
+      "id": 3,
+      "targets": [
+        {
+          "expr": "pulse_memory_used_bytes",
+          "legendFormat": "used ({{host}})",
+          "refId": "A"
+        },
+        {
+          "expr": "pulse_memory_available_bytes",
+          "legendFormat": "available ({{host}})",
+          "refId": "B"
+        },
+        {
+          "expr": "pulse_memory_total_bytes",
+          "legendFormat": "total ({{host}})",
+          "refId": "C"
+        }
+      ],
+      "title": "Memory Capacity Breakdown",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "max": 100,
+          "min": 0,
+          "unit": "percent"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 9 },
+      "id": 4,
+      "targets": [
+        {
+          "expr": "pulse_disk_utilization_percent",
+          "legendFormat": "{{host}} {{mountpoint}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Disk Utilization (%) by Mountpoint",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "Bps"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 17 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "rate(pulse_network_receive_bytes_total[1m])",
+          "legendFormat": "rx {{host}} {{interface}}",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(pulse_network_transmit_bytes_total[1m])",
+          "legendFormat": "tx {{host}} {{interface}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Network Throughput (Rx / Tx)",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 25 },
+      "id": 101,
+      "title": "Pulse Agent Self-Observability",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "options": {
+                "0": { "color": "red", "text": "DOWN" },
+                "1": { "color": "green", "text": "UP" }
+              },
+              "type": "value"
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 5, "w": 6, "x": 0, "y": 26 },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "pulse_agent_up",
+          "legendFormat": "up",
+          "refId": "A"
+        }
+      ],
+      "title": "Agent Status",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 5, "w": 6, "x": 6, "y": 26 },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "time() - pulse_agent_heartbeat_timestamp_seconds",
+          "legendFormat": "age",
+          "refId": "A"
+        }
+      ],
+      "title": "Heartbeat Age",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "max": 1,
+          "min": 0,
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 5, "w": 6, "x": 12, "y": 26 },
+      "id": 8,
+      "targets": [
+        {
+          "expr": "pulse_agent_spool_bytes / clamp_min(pulse_agent_spool_max_bytes, 1)",
+          "legendFormat": "spool utilization",
+          "refId": "A"
+        }
+      ],
+      "title": "Spool Capacity Used",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 5, "w": 6, "x": 18, "y": 26 },
+      "id": 9,
+      "targets": [
+        {
+          "expr": "process_resident_memory_bytes{job=\"pulse-agent\"}",
+          "legendFormat": "RSS",
+          "refId": "A"
+        }
+      ],
+      "title": "Agent RSS Memory (Target < 50 MB)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 31 },
+      "id": 10,
+      "targets": [
+        {
+          "expr": "rate(pulse_agent_samples_collected_total[1m])",
+          "legendFormat": "collected/s",
+          "refId": "A"
+        },
+        {
+          "expr": "rate(pulse_agent_samples_persisted_total[1m])",
+          "legendFormat": "persisted/s",
+          "refId": "B"
+        },
+        {
+          "expr": "rate(pulse_agent_samples_sent_total[1m])",
+          "legendFormat": "sent/s",
+          "refId": "C"
+        },
+        {
+          "expr": "rate(pulse_agent_samples_dropped_total[1m])",
+          "legendFormat": "dropped/s",
+          "refId": "D"
+        },
+        {
+          "expr": "rate(pulse_agent_samples_rejected_total[1m])",
+          "legendFormat": "rejected/s",
+          "refId": "E"
+        }
+      ],
+      "title": "Sample Pipeline Throughput",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "bytes"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 31 },
+      "id": 11,
+      "targets": [
+        {
+          "expr": "pulse_agent_spool_bytes",
+          "legendFormat": "spool bytes",
+          "refId": "A"
+        },
+        {
+          "expr": "pulse_agent_spool_max_bytes",
+          "legendFormat": "spool max bytes",
+          "refId": "B"
+        }
+      ],
+      "title": "Disk Spool Size vs Limit",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 39 },
+      "id": 12,
+      "targets": [
+        {
+          "expr": "increase(pulse_agent_send_retries_total[5m])",
+          "legendFormat": "send retries (5m)",
+          "refId": "A"
+        },
+        {
+          "expr": "increase(pulse_agent_collector_failures_total[5m])",
+          "legendFormat": "collector failures: {{collector}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Retries & Collector Failures (5m window)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "min": 0,
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 39 },
+      "id": 13,
+      "targets": [
+        {
+          "expr": "rate(process_cpu_seconds_total{job=\"pulse-agent\"}[1m])",
+          "legendFormat": "CPU cores (Target < 0.01)",
+          "refId": "A"
+        }
+      ],
+      "title": "Agent CPU Usage (Target < 1% of 1 Core)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "tags": ["pulse", "observability", "host"],
+  "templating": { "list": [] },
+  "time": { "from": "now-30m", "to": "now" },
+  "timepicker": {},
+  "timezone": "utc",
+  "title": "Pulse Agent & Host Overview",
+  "uid": "pulse-overview",
+  "version": 1
+}

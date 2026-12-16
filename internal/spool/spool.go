@@ -118,6 +118,9 @@ func Open(opts Options) (*DiskSpool, error) {
 	if err := s.recover(); err != nil {
 		return nil, err
 	}
+	if s.metrics != nil {
+		s.metrics.SpoolMaxBytes.Set(float64(s.maxBytes))
+	}
 	return s, nil
 }
 

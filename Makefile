@@ -2,7 +2,7 @@ BINARY_NAME := pulse
 CMD_PATH := ./cmd/agent
 BUILD_DIR := ./bin
 
-.PHONY: all build build-linux run test test-race vet lint fmt tidy clean
+.PHONY: all build build-linux run test test-race vet lint fmt tidy clean infra-up infra-down promtool-test
 
 all: fmt vet test build
 
@@ -35,3 +35,13 @@ tidy:
 
 clean:
 	rm -rf $(BUILD_DIR) coverage.out *.prof
+
+infra-up:
+	docker compose --env-file .env -f deploy/compose.yaml up -d
+
+infra-down:
+	docker compose -f deploy/compose.yaml down
+
+promtool-test:
+	docker run --rm --entrypoint promtool -v "$(CURDIR)/deploy/prometheus:/etc/prometheus:ro" prom/prometheus:v3.2.1 check config /etc/prometheus/prometheus.yml
+	docker run --rm --entrypoint promtool -v "$(CURDIR)/deploy/prometheus:/etc/prometheus:ro" prom/prometheus:v3.2.1 test rules /etc/prometheus/alerts_test.yml

@@ -1,0 +1,30 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+storage:
+  tsdb:
+    # Allow buffered sample replay up to 30m behind the latest TSDB timestamp,
+    # covering the 10-minute outage acceptance test with headroom.
+    out_of_order_time_window: 30m
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090
+
+  - job_name: pulse-agent
+    scrape_interval: 10s
+    static_configs:
+      - targets:
+          - host.docker.internal:9108

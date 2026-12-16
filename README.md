@@ -2,7 +2,7 @@
 
 **Pulse** is a lightweight, fault-tolerant Linux host observability agent written in Go. It collects system metrics, persists samples to a segmented disk spool before transmission, and delivers them to Prometheus using the **Prometheus Remote Write 1.0** protocol (Protobuf + Snappy).
 
-> **Project Status:** Phase 5 (Durable Segmented Disk Spool & Crash Recovery)
+> **Project Status:** Phase 6 (Observability Stack: Prometheus, Grafana, Alertmanager)
 
 ## Architecture
 
@@ -91,6 +91,35 @@ With race detector (requires CGO; works out of the box on Linux/macOS and CI):
 ```bash
 go test -race -count=1 ./...
 ```
+
+### Local Observability Stack (Docker Compose)
+
+1. Copy `.env.example` to `.env` and set your `ALERTMANAGER_SLACK_WEBHOOK_URL` and `GF_SECURITY_ADMIN_PASSWORD`:
+
+```bash
+cp .env.example .env
+```
+
+2. Validate Prometheus configuration and run alert rule unit tests:
+
+```bash
+docker run --rm --entrypoint promtool -v "$PWD/deploy/prometheus:/etc/prometheus:ro" prom/prometheus:v3.2.1 check config /etc/prometheus/prometheus.yml
+docker run --rm --entrypoint promtool -v "$PWD/deploy/prometheus:/etc/prometheus:ro" prom/prometheus:v3.2.1 test rules /etc/prometheus/alerts_test.yml
+```
+
+3. Start Prometheus (`:9090`), Alertmanager (`:9093`), and Grafana (`:3000`):
+
+```bash
+docker compose --env-file .env -f deploy/compose.yaml up -d
+```
+
+4. Run Pulse on the host:
+
+```bash
+go run ./cmd/agent
+```
+
+> **Linux host note:** Prometheus scrapes Pulse via `host.docker.internal:9108`. On Docker Desktop (Windows/macOS), `127.0.0.1:9108` is reachable automatically. On native Linux Docker, set `PULSE_INTERNAL_LISTEN_ADDR` to your Docker bridge IP (e.g. `172.17.0.1:9108`) rather than `0.0.0.0:9108` to keep the endpoint private.
 
 ## Repository Structure
 

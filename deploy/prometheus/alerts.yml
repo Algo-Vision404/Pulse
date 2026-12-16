@@ -1,0 +1,42 @@
+groups:
+  - name: pulse-agent-alerts
+    rules:
+      - alert: PulseAgentHeartbeatMissing
+        expr: (time() - pulse_agent_heartbeat_timestamp_seconds > 60) or absent(pulse_agent_up)
+        for: 1m
+        labels:
+          severity: critical
+          service: pulse
+        annotations:
+          summary: "Pulse agent heartbeat is missing"
+          description: "No heartbeat has been recorded by the Pulse agent for over 60s (and sustained for 1m)."
+
+      - alert: PulseSamplesDropped
+        expr: increase(pulse_agent_samples_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: pulse
+        annotations:
+          summary: "Pulse agent is dropping metric samples"
+          description: "Pulse dropped {{ $value | printf \"%.0f\" }} samples in the last 5 minutes due to spool limits or corruption."
+
+      - alert: PulseExcessiveCollectionFailures
+        expr: sum by (collector) (increase(pulse_agent_collector_failures_total[5m])) >= 3
+        for: 2m
+        labels:
+          severity: warning
+          service: pulse
+        annotations:
+          summary: "Pulse collector {{ $labels.collector }} is failing repeatedly"
+          description: "Collector {{ $labels.collector }} recorded {{ $value | printf \"%.0f\" }} failures in the last 5 minutes."
+
+      - alert: PulseSpoolApproachingCapacity
+        expr: (pulse_agent_spool_bytes / clamp_min(pulse_agent_spool_max_bytes, 1)) > 0.8
+        for: 2m
+        labels:
+          severity: warning
+          service: pulse
+        annotations:
+          summary: "Pulse disk spool usage exceeds 80% of capacity"
+          description: "Pulse disk spool is at {{ $value | humanizePercentage }} capacity; oldest samples will be evicted at 100%."

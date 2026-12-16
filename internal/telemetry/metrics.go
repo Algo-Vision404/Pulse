@@ -25,6 +25,7 @@ type Metrics struct {
 	SamplesDropped    prometheus.Counter
 	SendRetries       prometheus.Counter
 	SpoolBytes        prometheus.Gauge
+	SpoolMaxBytes     prometheus.Gauge
 	CollectorFailures *prometheus.CounterVec
 	HeartbeatSeconds  prometheus.Gauge
 	AgentUp           prometheus.Gauge
@@ -68,6 +69,10 @@ func NewMetrics() *Metrics {
 			Name: "pulse_agent_spool_bytes",
 			Help: "Current disk space consumed by the persistent spool in bytes.",
 		}),
+		SpoolMaxBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "pulse_agent_spool_max_bytes",
+			Help: "Configured maximum disk capacity of the persistent spool in bytes.",
+		}),
 		CollectorFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "pulse_agent_collector_failures_total",
 			Help: "Total number of collector execution failures or recovered panics.",
@@ -90,6 +95,7 @@ func NewMetrics() *Metrics {
 		m.SamplesDropped,
 		m.SendRetries,
 		m.SpoolBytes,
+		m.SpoolMaxBytes,
 		m.CollectorFailures,
 		m.HeartbeatSeconds,
 		m.AgentUp,

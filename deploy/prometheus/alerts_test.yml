@@ -1,0 +1,87 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 30s
+
+tests:
+  # 1. Heartbeat missing must NOT fire on a short 30s hiccup, and MUST fire after sustained outage.
+  - interval: 30s
+    input_series:
+      - series: 'pulse_agent_up{job="pulse-agent"}'
+        values: '1 1 1 1 1 1 1 1'
+      - series: 'pulse_agent_heartbeat_timestamp_seconds{job="pulse-agent"}'
+        # Eval times: 0s, 30s, 60s, 90s, 120s, 150s, 180s, 210s
+        # Stale from t=60s onward (time()-hb = 60, 90, 120, 150, 180, 210)
+        values: '0 30 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: PulseAgentHeartbeatMissing
+        exp_alerts: []
+      - eval_time: 2m30s
+        alertname: PulseAgentHeartbeatMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: pulse
+            exp_annotations:
+              summary: "Pulse agent heartbeat is missing"
+              description: "No heartbeat has been recorded by the Pulse agent for over 60s (and sustained for 1m)."
+
+  # 2. Dropped samples alert fires when counter increases.
+  - interval: 30s
+    input_series:
+      - series: 'pulse_agent_samples_dropped_total{job="pulse-agent"}'
+        values: '0 0 0 12 12 12 12'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PulseSamplesDropped
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: PulseSamplesDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: pulse
+            exp_annotations:
+              summary: "Pulse agent is dropping metric samples"
+              description: "Pulse dropped 12 samples in the last 5 minutes due to spool limits or corruption."
+
+  # 3. Single transient collector failure must NOT trigger PulseExcessiveCollectionFailures; >=3 sustained MUST trigger.
+  - interval: 30s
+    input_series:
+      - series: 'pulse_agent_collector_failures_total{job="pulse-agent",collector="disk"}'
+        values: '0 1 1 1 1 1 1 1'
+      - series: 'pulse_agent_collector_failures_total{job="pulse-agent",collector="network"}'
+        values: '0 0 4 4 4 4 4 4'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: PulseExcessiveCollectionFailures
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: pulse
+              collector: network
+            exp_annotations:
+              summary: "Pulse collector network is failing repeatedly"
+              description: "Collector network recorded 4 failures in the last 5 minutes."
+
+  # 4. Spool approaching capacity triggers above 80% for 2m, not at 50%.
+  - interval: 30s
+    input_series:
+      - series: 'pulse_agent_spool_bytes{job="pulse-agent"}'
+        values: '500 500 850 850 850 850 850 850'
+      - series: 'pulse_agent_spool_max_bytes{job="pulse-agent"}'
+        values: '1000 1000 1000 1000 1000 1000 1000 1000'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: PulseSpoolApproachingCapacity
+        exp_alerts: []
+      - eval_time: 3m30s
+        alertname: PulseSpoolApproachingCapacity
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: pulse
+            exp_annotations:
+              summary: "Pulse disk spool usage exceeds 80% of capacity"
+              description: "Pulse disk spool is at 85% capacity; oldest samples will be evicted at 100%."
