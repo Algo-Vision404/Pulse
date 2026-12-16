@@ -21,6 +21,7 @@ tests:
         alertname: PulseAgentHeartbeatMissing
         exp_alerts:
           - exp_labels:
+              job: pulse-agent
               severity: critical
               service: pulse
             exp_annotations:
@@ -40,6 +41,7 @@ tests:
         alertname: PulseSamplesDropped
         exp_alerts:
           - exp_labels:
+              job: pulse-agent
               severity: warning
               service: pulse
             exp_annotations:
@@ -80,6 +82,7 @@ tests:
         alertname: PulseSpoolApproachingCapacity
         exp_alerts:
           - exp_labels:
+              job: pulse-agent
               severity: warning
               service: pulse
             exp_annotations:
