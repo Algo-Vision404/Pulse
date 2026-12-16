@@ -60,8 +60,11 @@ func TestCollectAllIsolatesFailuresAndPanics(t *testing.T) {
 	}
 
 	samples, failures := CollectAll(context.Background(), collectors, logger)
-	if failures != 2 {
-		t.Errorf("failures = %d, want 2", failures)
+	if len(failures) != 2 {
+		t.Errorf("len(failures) = %d, want 2", len(failures))
+	}
+	if len(failures) >= 2 && (failures[0].Collector != "failing" || failures[1].Collector != "panicking") {
+		t.Errorf("unexpected failure names: %+v", failures)
 	}
 	if len(samples) != 1 {
 		t.Fatalf("len(samples) = %d, want 1", len(samples))
@@ -95,8 +98,8 @@ func TestCollectAllRunsConcurrently(t *testing.T) {
 	samples, failures := CollectAll(context.Background(), collectors, nil)
 	elapsed := time.Since(start)
 
-	if failures != 0 {
-		t.Fatalf("failures = %d, want 0", failures)
+	if len(failures) != 0 {
+		t.Fatalf("len(failures) = %d, want 0", len(failures))
 	}
 	if len(samples) != 3 {
 		t.Fatalf("len(samples) = %d, want 3", len(samples))

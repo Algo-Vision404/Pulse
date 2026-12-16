@@ -2,7 +2,7 @@
 
 **Pulse** is a lightweight, fault-tolerant Linux host observability agent written in Go. It collects system metrics, persists samples to a segmented disk spool before transmission, and delivers them to Prometheus using the **Prometheus Remote Write 1.0** protocol (Protobuf + Snappy).
 
-> **Project Status:** Phase 3 (CPU, Memory, Disk, and Network Collectors)
+> **Project Status:** Phase 4 (Prometheus Remote Write 1.0 & Self-Observability)
 
 ## Architecture
 
@@ -21,7 +21,8 @@
 
 - **Collectors (`internal/collector`)**: Independent metric collectors using `gopsutil/v4`. A failure in one collector never halts other collectors.
 - **Disk Spool (`internal/spool`)**: *(Upcoming — Phase 5)* Segmented write-ahead disk queue for crash-safe persistence and replay.
-- **Remote Write Sender (`internal/sender`)**: *(Upcoming — Phase 4)* Prometheus Remote Write 1.0 client with Snappy compression and jittered exponential backoff.
+- **Remote Write Sender (`internal/sender`)**: Prometheus Remote Write 1.0 client (`prompb.WriteRequest`) with block Snappy compression, permanent 4xx rejection tracking, and jittered exponential backoff for 429/5xx/network errors.
+- **Self-Observability (`internal/telemetry`)**: Isolated Prometheus registry exposed on `127.0.0.1:9108/metrics` (and `/healthz`) tracking collected/persisted/sent/rejected/dropped samples, retries, spool size, collector failures, heartbeat, and Go/process stats.
 - **Configuration (`internal/config`)**: Environment-based configuration with sensible defaults.
 
 ## Current Capabilities (Phase 1–3)

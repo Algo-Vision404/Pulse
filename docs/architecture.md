@@ -9,6 +9,6 @@ This document tracks the evolving architecture of Pulse across implementation ph
 3. **At-Least-Once Delivery**: Unacknowledged samples remain on disk until Prometheus returns HTTP 2xx. Duplicate delivery is possible on crash/retry after server ingest and is documented in detail in Phase 4–5.
 4. **Explicit Context Propagation**: All collection, I/O, and network operations accept `context.Context` for cancellation and deadlines.
 
-## Phase 3 State
+## Phase 4 State
 
-In Phase 3, `internal/collector` provides independent `CPUCollector`, `MemoryCollector`, `DiskCollector`, and `NetworkCollector` implementations. `CollectAll` executes collectors concurrently using per-goroutine result slots (`sync.WaitGroup` + `recover()`) so there is no shared-slice lock contention and a failure or panic in one collector cannot affect sibling collectors.
+In Phase 4, collected samples are encoded into sorted `prompb.WriteRequest` payloads, Snappy-compressed, and transmitted to Prometheus via `internal/sender` with jittered exponential backoff. Pulse also exposes its own self-observability metrics on a loopback-only HTTP `/metrics` endpoint via `internal/telemetry`. See [ADR 0001](decisions/0001-remote-write-at-least-once.md) for at-least-once delivery semantics.

@@ -17,17 +17,23 @@ type Collector interface {
 	Collect(ctx context.Context) ([]Sample, error)
 }
 
+// CollectorFailure records an error from a named collector during a collection cycle.
+type CollectorFailure struct {
+	Collector string
+	Err       error
+}
+
 type collectResult struct {
 	samples []Sample
 	err     error
 }
 
 // CollectAll executes all collectors concurrently and independently, returning all gathered
-// samples and the count of collectors that failed (including recovered panics).
+// samples and any per-collector failures (including recovered panics).
 // A failure in one collector never aborts or blocks sibling collectors.
-func CollectAll(ctx context.Context, collectors []Collector, logger *slog.Logger) ([]Sample, int) {
+func CollectAll(ctx context.Context, collectors []Collector, logger *slog.Logger) ([]Sample, []CollectorFailure) {
 	if len(collectors) == 0 {
-		return nil, 0
+		return nil, nil
 	}
 
 	results := make([]collectResult, len(collectors))
@@ -59,13 +65,17 @@ func CollectAll(ctx context.Context, collectors []Collector, logger *slog.Logger
 	wg.Wait()
 
 	var allSamples []Sample
-	failures := 0
+	var failures []CollectorFailure
 	for i, res := range results {
 		if res.err != nil {
-			failures++
+			name := collectors[i].Name()
+			failures = append(failures, CollectorFailure{
+				Collector: name,
+				Err:       res.err,
+			})
 			if logger != nil {
 				logger.Error("collector failed",
-					slog.String("collector", collectors[i].Name()),
+					slog.String("collector", name),
 					slog.Any("error", res.err),
 				)
 			}

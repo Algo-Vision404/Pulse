@@ -1,0 +1,211 @@
+package sender
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang/snappy"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/prometheus/prompb"
+
+	"github.com/kop/pulse/internal/collector"
+	"github.com/kop/pulse/internal/telemetry"
+)
+
+func sampleBatch() []collector.Sample {
+	now := time.Unix(1700000000, 0).UTC()
+	return []collector.Sample{
+		collector.NewSample(collector.MetricCPUUtilizationPercent, collector.MetricGauge, 55.2, now, "host-1", nil),
+		collector.NewSample(collector.MetricMemoryUsedBytes, collector.MetricGauge, 1024, now, "host-1", nil),
+	}
+}
+
+func TestRemoteWriteSenderSuccessHeadersAndPayload(t *testing.T) {
+	var gotContentType, gotEncoding, gotVersion string
+	var decoded prompb.WriteRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotContentType = r.Header.Get("Content-Type")
+		gotEncoding = r.Header.Get("Content-Encoding")
+		gotVersion = r.Header.Get("X-Prometheus-Remote-Write-Version")
+
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		raw, err := snappy.Decode(nil, body)
+		if err != nil {
+			t.Fatalf("snappy decode: %v", err)
+		}
+		if err := decoded.Unmarshal(raw); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	metrics := telemetry.NewMetrics()
+	s, err := NewRemoteWriteSender(Options{
+		Endpoint:       srv.URL,
+		Timeout:        2 * time.Second,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+		MaxAttempts:    3,
+		Metrics:        metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+
+	if err := s.Send(context.Background(), sampleBatch()); err != nil {
+		t.Fatalf("Send unexpected error: %v", err)
+	}
+
+	if gotContentType != "application/x-protobuf" {
+		t.Errorf("Content-Type = %q, want application/x-protobuf", gotContentType)
+	}
+	if gotEncoding != "snappy" {
+		t.Errorf("Content-Encoding = %q, want snappy", gotEncoding)
+	}
+	if gotVersion != "0.1.0" {
+		t.Errorf("X-Prometheus-Remote-Write-Version = %q, want 0.1.0", gotVersion)
+	}
+	if len(decoded.Timeseries) != 2 {
+		t.Errorf("decoded timeseries = %d, want 2", len(decoded.Timeseries))
+	}
+	if got := testutil.ToFloat64(metrics.SamplesSent); got != 2 {
+		t.Errorf("SamplesSent = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(metrics.SendRetries); got != 0 {
+		t.Errorf("SendRetries = %v, want 0", got)
+	}
+}
+
+func TestRemoteWriteSenderRetries429And5xxThenSucceeds(t *testing.T) {
+	var attempts atomic.Int32
+	statuses := []int{http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusOK}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx := int(attempts.Add(1)) - 1
+		w.WriteHeader(statuses[idx])
+	}))
+	defer srv.Close()
+
+	var sleeps []time.Duration
+	metrics := telemetry.NewMetrics()
+	s, err := NewRemoteWriteSender(Options{
+		Endpoint:       srv.URL,
+		InitialBackoff: 100 * time.Millisecond,
+		MaxBackoff:     500 * time.Millisecond,
+		MaxAttempts:    4,
+		Metrics:        metrics,
+		JitterFn:       func(max time.Duration) time.Duration { return max },
+		SleepFn: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+
+	if err := s.Send(context.Background(), sampleBatch()); err != nil {
+		t.Fatalf("Send unexpected error: %v", err)
+	}
+	if attempts.Load() != 3 {
+		t.Errorf("attempts = %d, want 3", attempts.Load())
+	}
+	if len(sleeps) != 2 || sleeps[0] != 100*time.Millisecond || sleeps[1] != 200*time.Millisecond {
+		t.Errorf("unexpected backoff sequence: %v", sleeps)
+	}
+	if got := testutil.ToFloat64(metrics.SendRetries); got != 2 {
+		t.Errorf("SendRetries = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(metrics.SamplesSent); got != 2 {
+		t.Errorf("SamplesSent = %v, want 2", got)
+	}
+}
+
+func TestRemoteWriteSenderPermanent4xxDoesNotRetry(t *testing.T) {
+	var attempts atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		http.Error(w, "out of bounds sample", http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	metrics := telemetry.NewMetrics()
+	s, err := NewRemoteWriteSender(Options{
+		Endpoint:       srv.URL,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+		MaxAttempts:    5,
+		Metrics:        metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+
+	err = s.Send(context.Background(), sampleBatch())
+	if !errors.Is(err, ErrPermanent) {
+		t.Fatalf("expected ErrPermanent, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Errorf("attempts = %d, want 1 (no retry on 400)", attempts.Load())
+	}
+	if got := testutil.ToFloat64(metrics.SamplesRejected); got != 2 {
+		t.Errorf("SamplesRejected = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(metrics.SendRetries); got != 0 {
+		t.Errorf("SendRetries = %v, want 0", got)
+	}
+}
+
+func TestRemoteWriteSenderRetriesTimeoutAndExhaustsMaxAttempts(t *testing.T) {
+	var attempts atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	metrics := telemetry.NewMetrics()
+	s, err := NewRemoteWriteSender(Options{
+		Endpoint:       srv.URL,
+		Timeout:        30 * time.Millisecond,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     20 * time.Millisecond,
+		MaxAttempts:    2,
+		Metrics:        metrics,
+		SleepFn:        func(context.Context, time.Duration) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+
+	err = s.Send(context.Background(), sampleBatch())
+	if err == nil {
+		t.Fatal("expected timeout error after max attempts, got nil")
+	}
+	if errors.Is(err, ErrPermanent) {
+		t.Errorf("timeout error must not be marked ErrPermanent: %v", err)
+	}
+	if attempts.Load() != 2 {
+		t.Errorf("attempts = %d, want 2", attempts.Load())
+	}
+	if got := testutil.ToFloat64(metrics.SendRetries); got != 1 {
+		t.Errorf("SendRetries = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(metrics.SamplesRejected); got != 0 {
+		t.Errorf("SamplesRejected = %v, want 0 on transient timeout", got)
+	}
+}

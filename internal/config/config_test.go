@@ -15,7 +15,8 @@ func mapLookup(env map[string]string) func(string) (string, bool) {
 }
 
 func TestLoadDefaults(t *testing.T) {
-	cfg, err := LoadFromLookup(
+	cfg, err := LoadFromSources(
+		nil,
 		mapLookup(nil),
 		func() (string, error) { return "test-linux-host", nil },
 	)
@@ -31,77 +32,137 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.LogLevel != slog.LevelInfo {
 		t.Errorf("LogLevel = %v, want %v", cfg.LogLevel, slog.LevelInfo)
 	}
+	if cfg.InternalListenAddr != "127.0.0.1:9108" {
+		t.Errorf("InternalListenAddr = %q, want 127.0.0.1:9108", cfg.InternalListenAddr)
+	}
+	if cfg.RemoteWriteURL != "http://localhost:9090/api/v1/write" {
+		t.Errorf("RemoteWriteURL = %q", cfg.RemoteWriteURL)
+	}
+	if cfg.RetryMaxAttempts != 5 {
+		t.Errorf("RetryMaxAttempts = %d, want 5", cfg.RetryMaxAttempts)
+	}
 }
 
-func TestLoadOverrides(t *testing.T) {
-	cfg, err := LoadFromLookup(
+func TestLoadYAMLAndEnvOverride(t *testing.T) {
+	yamlCfg := []byte(`
+host_id: yaml-host
+collection_interval: 15s
+log_level: warn
+remote_write_url: http://prom.internal:9090/api/v1/write
+remote_write_timeout: 5s
+retry_initial_backoff: 500ms
+retry_max_backoff: 30s
+retry_max_attempts: 3
+spool_dir: /var/lib/pulse/spool
+spool_max_bytes: 52428800
+`)
+
+	cfg, err := LoadFromSources(
+		yamlCfg,
 		mapLookup(map[string]string{
-			"PULSE_HOST_ID":             "prod-node-01",
+			"PULSE_HOST_ID":             "env-override-host",
 			"PULSE_COLLECTION_INTERVAL": "5s",
 			"PULSE_LOG_LEVEL":           "debug",
+			"PULSE_RETRY_MAX_ATTEMPTS":  "8",
 		}),
 		func() (string, error) { return "ignored", nil },
 	)
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
-	if cfg.HostID != "prod-node-01" {
-		t.Errorf("HostID = %q, want %q", cfg.HostID, "prod-node-01")
+	if cfg.HostID != "env-override-host" {
+		t.Errorf("HostID = %q, want env-override-host", cfg.HostID)
 	}
 	if cfg.CollectionInterval != 5*time.Second {
 		t.Errorf("CollectionInterval = %s, want 5s", cfg.CollectionInterval)
 	}
 	if cfg.LogLevel != slog.LevelDebug {
-		t.Errorf("LogLevel = %v, want %v", cfg.LogLevel, slog.LevelDebug)
+		t.Errorf("LogLevel = %v, want debug", cfg.LogLevel)
+	}
+	if cfg.RemoteWriteURL != "http://prom.internal:9090/api/v1/write" {
+		t.Errorf("RemoteWriteURL = %q", cfg.RemoteWriteURL)
+	}
+	if cfg.RetryInitialBackoff != 500*time.Millisecond {
+		t.Errorf("RetryInitialBackoff = %s, want 500ms", cfg.RetryInitialBackoff)
+	}
+	if cfg.RetryMaxAttempts != 8 {
+		t.Errorf("RetryMaxAttempts = %d, want 8", cfg.RetryMaxAttempts)
+	}
+	if cfg.SpoolDir != "/var/lib/pulse/spool" {
+		t.Errorf("SpoolDir = %q, want /var/lib/pulse/spool", cfg.SpoolDir)
+	}
+	if cfg.SpoolMaxBytes != 52428800 {
+		t.Errorf("SpoolMaxBytes = %d, want 52428800", cfg.SpoolMaxBytes)
 	}
 }
 
 func TestLoadErrors(t *testing.T) {
 	tests := []struct {
 		name       string
+		yaml       []byte
 		env        map[string]string
 		hostnameFn func() (string, error)
 	}{
 		{
 			name: "hostname error when PULSE_HOST_ID unset",
-			env:  nil,
 			hostnameFn: func() (string, error) {
 				return "", errors.New("hostname lookup failed")
 			},
 		},
 		{
 			name: "empty hostname",
-			env:  nil,
 			hostnameFn: func() (string, error) {
 				return "   ", nil
 			},
 		},
 		{
-			name: "invalid collection interval",
+			name:       "invalid collection interval",
+			env:        map[string]string{"PULSE_COLLECTION_INTERVAL": "not-a-duration"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "non-positive collection interval",
+			env:        map[string]string{"PULSE_COLLECTION_INTERVAL": "0s"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid log level",
+			env:        map[string]string{"PULSE_LOG_LEVEL": "verbose"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid remote write url",
+			env:        map[string]string{"PULSE_REMOTE_WRITE_URL": "ftp://invalid"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name: "max backoff smaller than initial backoff",
 			env: map[string]string{
-				"PULSE_COLLECTION_INTERVAL": "not-a-duration",
+				"PULSE_RETRY_INITIAL_BACKOFF": "10s",
+				"PULSE_RETRY_MAX_BACKOFF":     "2s",
 			},
 			hostnameFn: func() (string, error) { return "host-a", nil },
 		},
 		{
-			name: "non-positive collection interval",
-			env: map[string]string{
-				"PULSE_COLLECTION_INTERVAL": "0s",
-			},
+			name:       "negative retry attempts",
+			env:        map[string]string{"PULSE_RETRY_MAX_ATTEMPTS": "-1"},
 			hostnameFn: func() (string, error) { return "host-a", nil },
 		},
 		{
-			name: "invalid log level",
-			env: map[string]string{
-				"PULSE_LOG_LEVEL": "verbose",
-			},
+			name:       "non-positive spool max bytes",
+			env:        map[string]string{"PULSE_SPOOL_MAX_BYTES": "0"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "malformed yaml",
+			yaml:       []byte("collection_interval: [unclosed"),
 			hostnameFn: func() (string, error) { return "host-a", nil },
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := LoadFromLookup(mapLookup(tc.env), tc.hostnameFn); err == nil {
+			if _, err := LoadFromSources(tc.yaml, mapLookup(tc.env), tc.hostnameFn); err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
