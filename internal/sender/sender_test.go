@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -207,5 +208,70 @@ func TestRemoteWriteSenderRetriesTimeoutAndExhaustsMaxAttempts(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.SamplesRejected); got != 0 {
 		t.Errorf("SamplesRejected = %v, want 0 on transient timeout", got)
+	}
+}
+
+func TestRemoteWriteSenderRetryAfterCappedAndContextCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "10")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	var sleeps []time.Duration
+	s, err := NewRemoteWriteSender(Options{
+		Endpoint:       srv.URL,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     2 * time.Second,
+		MaxAttempts:    3,
+		JitterFn:       func(time.Duration) time.Duration { return 0 },
+		SleepFn: func(_ context.Context, d time.Duration) error {
+			sleeps = append(sleeps, d)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+
+	if err := s.Send(context.Background(), sampleBatch()); err == nil {
+		t.Fatal("expected error after exhausting retries, got nil")
+	}
+	if len(sleeps) != 2 || sleeps[0] != 2*time.Second || sleeps[1] != 2*time.Second {
+		t.Errorf("expected Retry-After capped at MaxBackoff (2s), got %v", sleeps)
+	}
+
+	// Verify real sleepWithContext cancellation & completion plus fullJitter bounds.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := sleepWithContext(ctx, time.Second); !errors.Is(err, context.Canceled) {
+		t.Errorf("sleepWithContext canceled = %v, want context.Canceled", err)
+	}
+	if err := sleepWithContext(context.Background(), time.Millisecond); err != nil {
+		t.Errorf("sleepWithContext completion = %v, want nil", err)
+	}
+	for i := 0; i < 10; i++ {
+		if j := fullJitter(50 * time.Millisecond); j < 0 || j > 50*time.Millisecond {
+			t.Fatalf("fullJitter out of bounds: %v", j)
+		}
+	}
+}
+
+func TestPermanentErrorFormattingAndUnwrap(t *testing.T) {
+	e1 := &PermanentError{StatusCode: http.StatusBadRequest, Body: "bad label"}
+	if !strings.Contains(e1.Error(), "400") || !strings.Contains(e1.Error(), "bad label") {
+		t.Errorf("unexpected PermanentError.Error(): %q", e1.Error())
+	}
+	if !errors.Is(e1, ErrPermanent) {
+		t.Error("expected e1 to unwrap to ErrPermanent")
+	}
+
+	inner := errors.New("encode boom")
+	e2 := &PermanentError{Err: inner}
+	if !strings.Contains(e2.Error(), "encode boom") {
+		t.Errorf("unexpected PermanentError.Error(): %q", e2.Error())
+	}
+	if !errors.Is(e2, ErrPermanent) || !errors.Is(e2, inner) {
+		t.Error("expected e2 to unwrap to both ErrPermanent and inner")
 	}
 }
