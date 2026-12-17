@@ -27,16 +27,43 @@
 - **Self-Observability & Profiling (`internal/telemetry`)**: Isolated Prometheus registry exposed on `127.0.0.1:9108/metrics` (and `/healthz`) tracking collected/persisted/sent/rejected/dropped samples, retries, spool size, collector failures, heartbeat, and Go/process stats, plus an opt-in `pprof` server (`PULSE_PPROF_LISTEN_ADDR`).
 - **Configuration (`internal/config`)**: Optional YAML configuration (`-config` or `PULSE_CONFIG_FILE`) with environment variable overrides and strict validation.
 
+## Metrics & Alerts
+
+### Host Metrics
+
+Collected every `10s` (configurable) with a `host` label and UTC timestamps:
+
+- **CPU**: `pulse_cpu_utilization_percent` (gauge)
+- **Memory**: `pulse_memory_total_bytes`, `pulse_memory_used_bytes`, `pulse_memory_available_bytes`, `pulse_memory_utilization_percent` (gauges)
+- **Disk** (per physical mountpoint): `pulse_disk_total_bytes`, `pulse_disk_used_bytes`, `pulse_disk_available_bytes`, `pulse_disk_utilization_percent` (gauges, labeled with `mountpoint` and optional `device`)
+- **Network** (per interface): `pulse_network_receive_bytes_total`, `pulse_network_transmit_bytes_total` (counters, labeled with `interface`)
+
+### Agent Self-Observability (`/metrics` & `/healthz`)
+
+Exposed locally on `PULSE_INTERNAL_LISTEN_ADDR` (`127.0.0.1:9108` by default), alongside standard Go (`go_*`) and process (`process_*`) collectors:
+
+- `pulse_agent_up` (gauge): `1` while running, `0` on shutdown
+- `pulse_agent_heartbeat_timestamp_seconds` (gauge): Unix timestamp of last collection heartbeat
+- `pulse_agent_samples_collected_total` (counter): Samples gathered by host collectors
+- `pulse_agent_samples_persisted_total` (counter): Samples durably written to the disk spool
+- `pulse_agent_samples_sent_total` (counter): Samples acknowledged by Remote Write (`2xx`)
+- `pulse_agent_samples_rejected_total` (counter): Samples permanently rejected (`4xx`, except `429`)
+- `pulse_agent_samples_dropped_total` (counter): Samples dropped due to spool capacity limits or corruption
+- `pulse_agent_send_retries_total` (counter): Transient Remote Write retry attempts
+- `pulse_agent_spool_bytes` / `pulse_agent_spool_max_bytes` (gauges): Current vs. configured max spool bytes
+- `pulse_agent_collector_failures_total{collector}` (counter): Per-collector errors or recovered panics
+
+### Alerting & Grafana
+
+- **Alert Rules** (`deploy/prometheus/alerts.yml`, tested in `deploy/prometheus/alerts_test.yml`): `PulseAgentHeartbeatMissing`, `PulseSamplesDropped`, `PulseExcessiveCollectionFailures`, and `PulseSpoolApproachingCapacity` (routed to Alertmanager in `deploy/alertmanager/alertmanager.yml`).
+- **Grafana Dashboard**: Provisioned automatically at `deploy/grafana/dashboards/pulse-overview.json`.
+- **Runbook**: See [docs/runbooks/alerts.md](docs/runbooks/alerts.md) for triage steps.
+
 ## Capabilities
 
 - Structured logging via Go's standard `log/slog`.
 - Graceful shutdown on `SIGINT` / `SIGTERM` using context cancellation.
 - Concurrent, fault-isolated collector execution (`CollectAll` runs each collector in its own goroutine with panic recovery and independent error handling).
-- Host metrics collected every 10 seconds (configurable) with `host` label and UTC timestamps:
-  - **CPU**: `pulse_cpu_utilization_percent` (gauge)
-  - **Memory**: `pulse_memory_total_bytes`, `pulse_memory_used_bytes`, `pulse_memory_available_bytes`, `pulse_memory_utilization_percent` (gauges)
-  - **Disk** (per physical mountpoint): `pulse_disk_total_bytes`, `pulse_disk_used_bytes`, `pulse_disk_available_bytes`, `pulse_disk_utilization_percent` (gauges, labeled with `mountpoint` and `device`)
-  - **Network** (per interface): `pulse_network_receive_bytes_total`, `pulse_network_transmit_bytes_total` (counters, labeled with `interface`)
 
 ## Quick Start
 
@@ -56,6 +83,26 @@ cp .env.example .env
 
 You can also pass a YAML file via `-config /path/to/pulse.yaml` or `PULSE_CONFIG_FILE`; environment variables always override YAML values.
 
+<details>
+<summary>Example YAML configuration</summary>
+
+```yaml
+host_id: edge-node-01
+collection_interval: 10s
+log_level: info
+internal_listen_addr: 127.0.0.1:9108
+# pprof_listen_addr: 127.0.0.1:6060
+remote_write_url: http://localhost:9090/api/v1/write
+remote_write_timeout: 10s
+retry_initial_backoff: 1s
+retry_max_backoff: 60s
+retry_max_attempts: 5
+spool_dir: ./data/spool
+spool_max_bytes: 104857600
+```
+
+</details>
+
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PULSE_HOST_ID` | OS hostname | `host` label attached to every metric sample |
@@ -71,21 +118,24 @@ You can also pass a YAML file via `-config /path/to/pulse.yaml` or `PULSE_CONFIG
 | `PULSE_RETRY_MAX_BACKOFF` | `60s` | Maximum retry backoff cap |
 | `PULSE_RETRY_MAX_ATTEMPTS` | `5` | Max attempts per send call before pausing (`0` = unlimited until shutdown) |
 
-### Run the Agent
+### Build & Run the Agent
 
 On Linux / macOS (with `make`):
 
 ```bash
+make build       # builds ./bin/pulse
+make build-linux # cross-compiles ./bin/pulse-linux-amd64
 make run
 ```
 
 On Windows PowerShell or directly with `go`:
 
 ```powershell
+go build -o bin/pulse.exe ./cmd/agent
 go run ./cmd/agent
 ```
 
-Optionally override settings inline:
+Optionally pass `-config` or override settings inline:
 
 ```powershell
 $env:PULSE_COLLECTION_INTERVAL="2s"; $env:PULSE_LOG_LEVEL="debug"; go run ./cmd/agent
@@ -96,7 +146,7 @@ $env:PULSE_COLLECTION_INTERVAL="2s"; $env:PULSE_LOG_LEVEL="debug"; go run ./cmd/
 ```bash
 go test -v ./...
 go vet ./...
-go test -run='^$' -bench=. -benchmem ./internal/collector ./internal/sender ./internal/spool
+go test -run '^$' -bench . -benchmem ./internal/collector ./internal/sender ./internal/spool
 ```
 
 With race detector (requires CGO; works out of the box on Linux/macOS and CI):
@@ -170,3 +220,12 @@ pulse/
 ├── Makefile                # Common build/test/benchmark commands
 └── README.md
 ```
+
+## Documentation
+
+- [Architecture Overview](docs/architecture.md)
+- [Requirements Summary](docs/requirements.md)
+- [Alert Runbook](docs/runbooks/alerts.md)
+- [ADR 0001: Remote Write & At-Least-Once Delivery](docs/decisions/0001-remote-write-at-least-once.md)
+- [ADR 0002: Segmented Disk Spool](docs/decisions/0002-segmented-disk-spool.md)
+- [ADR 0003: Self-Monitoring & Limitations](docs/decisions/0003-observability-and-self-monitoring-limits.md)
