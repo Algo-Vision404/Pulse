@@ -262,3 +262,113 @@ func TestRunAgentBuffersDuringOutageSurvivesRestartAndReplays(t *testing.T) {
 		t.Errorf("replayed + new received samples = %d, want >= %d", got, wantMinimum)
 	}
 }
+
+func TestRunAgentRetiresPermanentlyRejectedBatch(t *testing.T) {
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte("invalid series"))
+	}))
+	defer promSrv.Close()
+
+	metrics := telemetry.NewMetrics()
+	sp, err := spool.Open(spool.Options{
+		Dir:         t.TempDir(),
+		MaxBytes:    1024 * 1024,
+		DisableSync: true,
+		Metrics:     metrics,
+	})
+	if err != nil {
+		t.Fatalf("spool.Open: %v", err)
+	}
+	defer sp.Close()
+
+	rwSender, err := sender.NewRemoteWriteSender(sender.Options{
+		Endpoint:       promSrv.URL,
+		Timeout:        2 * time.Second,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     50 * time.Millisecond,
+		MaxAttempts:    3,
+		Metrics:        metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+
+	cfg := config.Config{
+		HostID:              "reject-host",
+		CollectionInterval:  5 * time.Second,
+		InternalListenAddr:  "127.0.0.1:0",
+		PprofListenAddr:     "127.0.0.1:0",
+		RemoteWriteURL:      promSrv.URL,
+		RetryInitialBackoff: 10 * time.Millisecond,
+	}
+
+	collectors := []collector.Collector{
+		collector.NewMemoryCollector("reject-host"),
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	go func() {
+		errCh <- runAgent(ctx, cfg, collectors, sp, rwSender, metrics, logger)
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if testutil.ToFloat64(metrics.SamplesRejected) >= 4 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("runAgent: %v", err)
+	}
+
+	if got := testutil.ToFloat64(metrics.SamplesRejected); got < 4 {
+		t.Errorf("SamplesRejected = %v, want >= 4", got)
+	}
+	if sent := testutil.ToFloat64(metrics.SamplesSent); sent != 0 {
+		t.Errorf("SamplesSent = %v, want 0", sent)
+	}
+	if retries := testutil.ToFloat64(metrics.SendRetries); retries != 0 {
+		t.Errorf("SendRetries = %v, want 0 for permanent 4xx", retries)
+	}
+}
+
+func TestRunAgentFailsOnInvalidMetricsAddr(t *testing.T) {
+	metrics := telemetry.NewMetrics()
+	sp, err := spool.Open(spool.Options{
+		Dir:         t.TempDir(),
+		MaxBytes:    1024 * 1024,
+		DisableSync: true,
+		Metrics:     metrics,
+	})
+	if err != nil {
+		t.Fatalf("spool.Open: %v", err)
+	}
+	defer sp.Close()
+
+	rwSender, err := sender.NewRemoteWriteSender(sender.Options{
+		Endpoint: "http://127.0.0.1:9090/api/v1/write",
+		Metrics:  metrics,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+
+	cfg := config.Config{
+		HostID:              "invalid-addr-host",
+		CollectionInterval:  time.Second,
+		InternalListenAddr:  "127.0.0.1:-1",
+		RemoteWriteURL:      "http://127.0.0.1:9090/api/v1/write",
+		RetryInitialBackoff: 10 * time.Millisecond,
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	if err := runAgent(context.Background(), cfg, nil, sp, rwSender, metrics, logger); err == nil {
+		t.Fatal("expected error when internal metrics address is invalid, got nil")
+	}
+}

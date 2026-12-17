@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -178,5 +180,35 @@ func TestLoadErrors(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestLoadFromFileAndEnvConfigPath(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "pulse.yaml")
+	yamlBody := []byte("host_id: file-host\ncollection_interval: 12s\nlog_level: warn\n")
+	if err := os.WriteFile(cfgPath, yamlBody, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load(%q): %v", cfgPath, err)
+	}
+	if cfg.HostID != "file-host" || cfg.CollectionInterval != 12*time.Second || cfg.LogLevel != slog.LevelWarn {
+		t.Fatalf("unexpected config from file: %+v", cfg)
+	}
+
+	t.Setenv("PULSE_CONFIG_FILE", cfgPath)
+	t.Setenv("PULSE_HOST_ID", "env-wins")
+	cfgEnv, err := Load("")
+	if err != nil {
+		t.Fatalf("Load with PULSE_CONFIG_FILE: %v", err)
+	}
+	if cfgEnv.HostID != "env-wins" {
+		t.Errorf("HostID = %q, want env-wins", cfgEnv.HostID)
+	}
+
+	if _, err := Load(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
+		t.Fatal("expected error for missing config file, got nil")
 	}
 }
