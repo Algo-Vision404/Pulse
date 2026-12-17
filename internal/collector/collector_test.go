@@ -115,3 +115,18 @@ func TestCollectAllRunsConcurrently(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectAllEmptyAndCanceledContext(t *testing.T) {
+	samples, failures := CollectAll(context.Background(), nil, nil)
+	if len(samples) != 0 || len(failures) != 0 {
+		t.Fatalf("expected empty result for nil collectors, got samples=%d failures=%d", len(samples), len(failures))
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	samples, failures = CollectAll(ctx, []Collector{&stubCollector{name: "c1"}}, nil)
+	if len(samples) != 0 || len(failures) != 1 || !errors.Is(failures[0].Err, context.Canceled) {
+		t.Fatalf("expected context.Canceled failure, got samples=%d failures=%+v", len(samples), failures)
+	}
+}

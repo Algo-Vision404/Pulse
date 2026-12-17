@@ -87,4 +87,35 @@ func TestEncodeWriteRequestErrors(t *testing.T) {
 	if _, err := EncodeWriteRequest([]collector.Sample{{Name: "test_metric", Value: math.NaN(), Timestamp: now}}); err == nil {
 		t.Fatal("expected error for NaN sample value")
 	}
+	if _, err := EncodeWriteRequest([]collector.Sample{{Name: "test_metric", Value: math.Inf(1), Timestamp: now}}); err == nil {
+		t.Fatal("expected error for +Inf sample value")
+	}
+	if _, err := MarshalAndCompress(nil); err == nil {
+		t.Fatal("expected error for nil WriteRequest")
+	}
+
+	emptyReq, err := EncodeWriteRequest(nil)
+	if err != nil {
+		t.Fatalf("EncodeWriteRequest(nil) unexpected error: %v", err)
+	}
+	if len(emptyReq.Timeseries) != 0 || len(emptyReq.Metadata) != 0 {
+		t.Errorf("expected empty WriteRequest, got %+v", emptyReq)
+	}
+
+	unknownReq, err := EncodeWriteRequest([]collector.Sample{{
+		Name:      "custom_unknown",
+		Type:      collector.MetricType("other"),
+		Value:     1,
+		Timestamp: now,
+		Labels:    map[string]string{"__name__": "ignored", "empty": ""},
+	}})
+	if err != nil {
+		t.Fatalf("EncodeWriteRequest unknown type: %v", err)
+	}
+	if len(unknownReq.Metadata) != 1 || unknownReq.Metadata[0].Type != prompb.MetricMetadata_UNKNOWN {
+		t.Errorf("expected UNKNOWN metadata type, got %+v", unknownReq.Metadata)
+	}
+	if len(unknownReq.Timeseries) != 1 || len(unknownReq.Timeseries[0].Labels) != 1 {
+		t.Errorf("expected only __name__ label after filtering reserved/empty labels, got %+v", unknownReq.Timeseries)
+	}
 }

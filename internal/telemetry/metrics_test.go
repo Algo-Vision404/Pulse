@@ -85,3 +85,15 @@ func TestServeMetricsGracefulShutdown(t *testing.T) {
 		t.Fatal("ServeMetrics did not shut down within 2s")
 	}
 }
+
+func TestServeMetricsInvalidAddrAndNilHeartbeat(t *testing.T) {
+	var nilMetrics *Metrics
+	nilMetrics.RecordHeartbeat(time.Now())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if err := ServeMetrics(ctx, "127.0.0.1:-1", NewMetrics(), nil); err == nil {
+		t.Fatal("expected error for invalid metrics listen address, got nil")
+	}
+}
