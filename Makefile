@@ -2,7 +2,7 @@ BINARY_NAME := pulse
 CMD_PATH := ./cmd/agent
 BUILD_DIR := ./bin
 
-.PHONY: all build build-linux run test test-race vet lint fmt tidy clean infra-up infra-down promtool-test
+.PHONY: all build build-linux run test test-race bench vet lint fmt tidy clean infra-up infra-down promtool-test
 
 all: fmt vet test build
 
@@ -20,6 +20,9 @@ test:
 
 test-race:
 	go test -race -count=1 ./...
+
+bench:
+	go test -run='^$$' -bench=. -benchmem ./internal/collector ./internal/sender ./internal/spool
 
 vet:
 	go vet ./...

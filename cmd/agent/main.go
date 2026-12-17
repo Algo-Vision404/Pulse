@@ -108,6 +108,16 @@ func runAgent(
 		}
 	}()
 
+	if cfg.PprofListenAddr != "" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := telemetry.ServePprof(agentCtx, cfg.PprofListenAddr, logger); err != nil {
+				logger.Error("pprof server failed", slog.Any("error", err))
+			}
+		}()
+	}
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()

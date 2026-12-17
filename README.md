@@ -2,7 +2,7 @@
 
 **Pulse** is a lightweight, fault-tolerant Linux host observability agent written in Go. It collects system metrics, persists samples to a segmented disk spool before transmission, and delivers them to Prometheus using the **Prometheus Remote Write 1.0** protocol (Protobuf + Snappy).
 
-> **Project Status:** Phase 6 (Observability Stack: Prometheus, Grafana, Alertmanager)
+> **Project Status:** Phase 7 Complete (Verification, Benchmarks, Profiling & Hardening)
 
 ## Architecture
 
@@ -10,6 +10,8 @@
  Linux Host
  +--------------------- PULSE AGENT ---------------------+
  | collectors --> disk spool --> sender                  |
+ |     \-> /metrics, /healthz (127.0.0.1:9108)           |
+ |     \-> /debug/pprof/ (optional opt-in)               |
  +-----------------------------------|-------------------+
                                      | Prometheus Remote Write 1.0
                                      v
@@ -21,11 +23,11 @@
 
 - **Collectors (`internal/collector`)**: Independent metric collectors using `gopsutil/v4`. A failure in one collector never halts other collectors.
 - **Disk Spool (`internal/spool`)**: Segmented WAL (`seg-*.wal`) with dual-CRC32C framing, `fsync`-backed writes, atomic `ack.state` cursor, interrupted-tail truncation, corrupt-record recovery, and configurable disk cap (`PULSE_SPOOL_MAX_BYTES`) with oldest-segment eviction.
-- **Remote Write Sender (`internal/sender`)**: Prometheus Remote Write 1.0 client (`prompb.WriteRequest`) with block Snappy compression, permanent 4xx rejection tracking, and jittered exponential backoff for 429/5xx/network errors.
-- **Self-Observability (`internal/telemetry`)**: Isolated Prometheus registry exposed on `127.0.0.1:9108/metrics` (and `/healthz`) tracking collected/persisted/sent/rejected/dropped samples, retries, spool size, collector failures, heartbeat, and Go/process stats.
-- **Configuration (`internal/config`)**: Environment-based configuration with sensible defaults.
+- **Remote Write Sender (`internal/sender`)**: Prometheus Remote Write 1.0 client (`prompb.WriteRequest`) with block Snappy compression, permanent `4xx` rejection tracking, and jittered exponential backoff for `429`/`5xx`/network errors.
+- **Self-Observability & Profiling (`internal/telemetry`)**: Isolated Prometheus registry exposed on `127.0.0.1:9108/metrics` (and `/healthz`) tracking collected/persisted/sent/rejected/dropped samples, retries, spool size, collector failures, heartbeat, and Go/process stats, plus an opt-in `pprof` server (`PULSE_PPROF_LISTEN_ADDR`).
+- **Configuration (`internal/config`)**: Optional YAML configuration (`-config` or `PULSE_CONFIG_FILE`) with environment variable overrides and strict validation.
 
-## Current Capabilities (Phase 1–3)
+## Capabilities
 
 - Structured logging via Go's standard `log/slog`.
 - Graceful shutdown on `SIGINT` / `SIGTERM` using context cancellation.
@@ -42,6 +44,7 @@
 
 - Go 1.24+ (developed with Go 1.26)
 - Git
+- Docker / Docker Compose (optional, for the local Prometheus + Alertmanager + Grafana stack)
 
 ### Configuration
 
@@ -51,13 +54,22 @@ Copy `.env.example` to `.env` (or export variables directly in your shell):
 cp .env.example .env
 ```
 
-Available settings in Phase 1–2:
+You can also pass a YAML file via `-config /path/to/pulse.yaml` or `PULSE_CONFIG_FILE`; environment variables always override YAML values.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PULSE_HOST_ID` | OS hostname | `host` label attached to every metric sample |
 | `PULSE_COLLECTION_INTERVAL` | `10s` | Collection cadence |
 | `PULSE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
+| `PULSE_INTERNAL_LISTEN_ADDR` | `127.0.0.1:9108` | Local HTTP address for `/metrics` and `/healthz` |
+| `PULSE_PPROF_LISTEN_ADDR` | _(disabled)_ | Optional `pprof` HTTP listen address (e.g. `127.0.0.1:6060`) |
+| `PULSE_REMOTE_WRITE_URL` | `http://localhost:9090/api/v1/write` | Prometheus Remote Write 1.0 endpoint |
+| `PULSE_REMOTE_WRITE_TIMEOUT` | `10s` | HTTP request timeout per Remote Write attempt |
+| `PULSE_SPOOL_DIR` | `./data/spool` | Directory for segmented WAL files and `ack.state` |
+| `PULSE_SPOOL_MAX_BYTES` | `104857600` | Maximum spool disk footprint in bytes (`100 MiB`) |
+| `PULSE_RETRY_INITIAL_BACKOFF` | `1s` | Initial retry backoff for transient send errors |
+| `PULSE_RETRY_MAX_BACKOFF` | `60s` | Maximum retry backoff cap |
+| `PULSE_RETRY_MAX_ATTEMPTS` | `5` | Max attempts per send call before pausing (`0` = unlimited until shutdown) |
 
 ### Run the Agent
 
@@ -79,11 +91,12 @@ Optionally override settings inline:
 $env:PULSE_COLLECTION_INTERVAL="2s"; $env:PULSE_LOG_LEVEL="debug"; go run ./cmd/agent
 ```
 
-### Run Tests
+### Run Tests, Vet & Benchmarks
 
 ```bash
 go test -v ./...
 go vet ./...
+go test -run='^$' -bench=. -benchmem ./internal/collector ./internal/sender ./internal/spool
 ```
 
 With race detector (requires CGO; works out of the box on Linux/macOS and CI):
@@ -92,9 +105,16 @@ With race detector (requires CGO; works out of the box on Linux/macOS and CI):
 go test -race -count=1 ./...
 ```
 
-### Local Observability Stack (Docker Compose)
+To profile CPU or heap allocations locally, set `PULSE_PPROF_LISTEN_ADDR=127.0.0.1:6060` and inspect with `go tool pprof`:
 
-1. Copy `.env.example` to `.env` and set your `ALERTMANAGER_SLACK_WEBHOOK_URL` and `GF_SECURITY_ADMIN_PASSWORD`:
+```bash
+go tool pprof http://127.0.0.1:6060/debug/pprof/heap
+go tool pprof http://127.0.0.1:6060/debug/pprof/profile?seconds=30
+```
+
+### Local Observability Stack & Outage Acceptance Test
+
+1. Copy `.env.example` to `.env` and set `ALERTMANAGER_SLACK_WEBHOOK_URL` and `GF_SECURITY_ADMIN_PASSWORD`:
 
 ```bash
 cp .env.example .env
@@ -119,22 +139,34 @@ docker compose --env-file .env -f deploy/compose.yaml up -d
 go run ./cmd/agent
 ```
 
+5. Or run the automated outage/replay acceptance test (stops Prometheus during collection, verifies spool buffering, restarts Prometheus, and checks TSDB ingestion):
+
+```powershell
+./scripts/acceptance-outage-test.ps1 -BaselineSeconds 30 -OutageSeconds 600 -RecoveryWaitSeconds 60
+```
+
+```bash
+./scripts/acceptance-outage-test.sh 30 600 60
+```
+
 > **Linux host note:** Prometheus scrapes Pulse via `host.docker.internal:9108`. On Docker Desktop (Windows/macOS), `127.0.0.1:9108` is reachable automatically. On native Linux Docker, set `PULSE_INTERNAL_LISTEN_ADDR` to your Docker bridge IP (e.g. `172.17.0.1:9108`) rather than `0.0.0.0:9108` to keep the endpoint private.
 
 ## Repository Structure
 
 ```text
 pulse/
-├── cmd/agent/              # Agent binary entrypoint
+├── cmd/agent/              # Agent binary entrypoint, unit tests, and integration tests
 ├── internal/
-│   ├── collector/          # Metric sample model and host collectors
-│   ├── config/             # Environment configuration loader
-│   ├── sender/             # Prometheus Remote Write 1.0 sender (Phase 4)
-│   └── spool/              # Persistent segmented disk spool (Phase 5)
-├── deploy/                 # Docker Compose, Prometheus, Grafana, Alertmanager (Phase 6)
+│   ├── collector/          # Metric sample model, host collectors, and benchmarks
+│   ├── config/             # YAML & environment configuration loader
+│   ├── sender/             # Prometheus Remote Write 1.0 sender and benchmarks
+│   ├── spool/              # Persistent segmented disk spool and benchmarks
+│   └── telemetry/          # Self-observability /metrics, /healthz, and opt-in pprof server
+├── deploy/                 # Docker Compose, Prometheus, Grafana, Alertmanager
 ├── docs/                   # Architecture, requirements, runbooks, ADRs
+├── scripts/                # Outage acceptance test scripts (PowerShell & Bash)
 ├── .github/workflows/      # CI pipeline (go test, go vet, golangci-lint)
 ├── .env.example            # Configuration template (no real secrets)
-├── Makefile                # Common build/test commands
+├── Makefile                # Common build/test/benchmark commands
 └── README.md
 ```

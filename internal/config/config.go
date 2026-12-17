@@ -31,6 +31,7 @@ type Config struct {
 	CollectionInterval  time.Duration
 	LogLevel            slog.Level
 	InternalListenAddr  string
+	PprofListenAddr     string
 	RemoteWriteURL      string
 	RemoteWriteTimeout  time.Duration
 	RetryInitialBackoff time.Duration
@@ -45,6 +46,7 @@ type fileConfig struct {
 	CollectionInterval  string `yaml:"collection_interval"`
 	LogLevel            string `yaml:"log_level"`
 	InternalListenAddr  string `yaml:"internal_listen_addr"`
+	PprofListenAddr     string `yaml:"pprof_listen_addr"`
 	RemoteWriteURL      string `yaml:"remote_write_url"`
 	RemoteWriteTimeout  string `yaml:"remote_write_timeout"`
 	RetryInitialBackoff string `yaml:"retry_initial_backoff"`
@@ -146,6 +148,9 @@ func applyYAML(cfg *Config, yamlBytes []byte) error {
 	if v := strings.TrimSpace(fc.InternalListenAddr); v != "" {
 		cfg.InternalListenAddr = v
 	}
+	if v := strings.TrimSpace(fc.PprofListenAddr); v != "" {
+		cfg.PprofListenAddr = v
+	}
 	if v := strings.TrimSpace(fc.RemoteWriteURL); v != "" {
 		cfg.RemoteWriteURL = v
 	}
@@ -203,6 +208,9 @@ func applyEnv(cfg *Config, lookupEnv func(string) (string, bool)) error {
 	}
 	if v, ok := lookupTrimmed(lookupEnv, "PULSE_INTERNAL_LISTEN_ADDR"); ok {
 		cfg.InternalListenAddr = v
+	}
+	if v, ok := lookupTrimmed(lookupEnv, "PULSE_PPROF_LISTEN_ADDR"); ok {
+		cfg.PprofListenAddr = v
 	}
 	if v, ok := lookupTrimmed(lookupEnv, "PULSE_REMOTE_WRITE_URL"); ok {
 		cfg.RemoteWriteURL = v

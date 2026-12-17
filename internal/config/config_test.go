@@ -35,6 +35,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.InternalListenAddr != "127.0.0.1:9108" {
 		t.Errorf("InternalListenAddr = %q, want 127.0.0.1:9108", cfg.InternalListenAddr)
 	}
+	if cfg.PprofListenAddr != "" {
+		t.Errorf("PprofListenAddr = %q, want empty by default", cfg.PprofListenAddr)
+	}
 	if cfg.RemoteWriteURL != "http://localhost:9090/api/v1/write" {
 		t.Errorf("RemoteWriteURL = %q", cfg.RemoteWriteURL)
 	}
@@ -48,6 +51,8 @@ func TestLoadYAMLAndEnvOverride(t *testing.T) {
 host_id: yaml-host
 collection_interval: 15s
 log_level: warn
+internal_listen_addr: 127.0.0.1:9109
+pprof_listen_addr: 127.0.0.1:6060
 remote_write_url: http://prom.internal:9090/api/v1/write
 remote_write_timeout: 5s
 retry_initial_backoff: 500ms
@@ -63,6 +68,7 @@ spool_max_bytes: 52428800
 			"PULSE_HOST_ID":             "env-override-host",
 			"PULSE_COLLECTION_INTERVAL": "5s",
 			"PULSE_LOG_LEVEL":           "debug",
+			"PULSE_PPROF_LISTEN_ADDR":   "127.0.0.1:6061",
 			"PULSE_RETRY_MAX_ATTEMPTS":  "8",
 		}),
 		func() (string, error) { return "ignored", nil },
@@ -78,6 +84,12 @@ spool_max_bytes: 52428800
 	}
 	if cfg.LogLevel != slog.LevelDebug {
 		t.Errorf("LogLevel = %v, want debug", cfg.LogLevel)
+	}
+	if cfg.InternalListenAddr != "127.0.0.1:9109" {
+		t.Errorf("InternalListenAddr = %q, want 127.0.0.1:9109", cfg.InternalListenAddr)
+	}
+	if cfg.PprofListenAddr != "127.0.0.1:6061" {
+		t.Errorf("PprofListenAddr = %q, want 127.0.0.1:6061", cfg.PprofListenAddr)
 	}
 	if cfg.RemoteWriteURL != "http://prom.internal:9090/api/v1/write" {
 		t.Errorf("RemoteWriteURL = %q", cfg.RemoteWriteURL)
