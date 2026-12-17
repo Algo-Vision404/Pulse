@@ -432,3 +432,108 @@ func TestSpoolConcurrentProducerConsumer(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestSpoolSkipsCorruptMidSegmentHeaderAndRecoversSubsequentBatch(t *testing.T) {
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	sp, err := Open(Options{
+		Dir:         dir,
+		MaxBytes:    1024 * 1024,
+		DisableSync: true,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	if err := sp.Append(makeSamples(1, 2)); err != nil {
+		t.Fatalf("Append(1): %v", err)
+	}
+	offsetAfterFirst := sp.TotalBytes()
+
+	if err := sp.Append(makeSamples(2, 2)); err != nil {
+		t.Fatalf("Append(2): %v", err)
+	}
+	if err := sp.Append(makeSamples(3, 2)); err != nil {
+		t.Fatalf("Append(3): %v", err)
+	}
+	_ = sp.Close()
+
+	// Corrupt the header of record 2 so header parsing fails and recovery must resynchronize at record 3.
+	segPath := filepath.Join(dir, "seg-0000000000000001.wal")
+	data, err := os.ReadFile(segPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	data[offsetAfterFirst+5] ^= 0xFF
+	if err := os.WriteFile(segPath, data, 0o640); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	sp, err = Open(Options{
+		Dir:         dir,
+		MaxBytes:    1024 * 1024,
+		DisableSync: true,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer sp.Close()
+
+	ctx := context.Background()
+	b1, err := sp.ReadNext(ctx)
+	if err != nil || b1.Samples[0].Value != 100 {
+		t.Fatalf("expected batch 1 intact, got %+v, err=%v", b1, err)
+	}
+	_ = sp.Ack(b1)
+
+	b3, err := sp.ReadNext(ctx)
+	if err != nil {
+		t.Fatalf("ReadNext after corrupt header: %v", err)
+	}
+	if b3.Samples[0].Value != 300 {
+		t.Fatalf("expected batch 3 (300) recovered, got %v", b3.Samples[0].Value)
+	}
+	_ = sp.Ack(b3)
+}
+
+func TestSpoolClosedAndBatchTooLargeErrors(t *testing.T) {
+	metrics := telemetry.NewMetrics()
+	sp, err := Open(Options{
+		Dir:         t.TempDir(),
+		MaxBytes:    128,
+		DisableSync: true,
+		Metrics:     metrics,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	err = sp.Append(makeSamples(1, 5))
+	if !errors.Is(err, ErrBatchTooLarge) {
+		t.Fatalf("expected ErrBatchTooLarge, got %v", err)
+	}
+	if dropped := testutil.ToFloat64(metrics.SamplesDropped); dropped != 5 {
+		t.Errorf("SamplesDropped = %v, want 5", dropped)
+	}
+
+	if err := sp.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// Idempotent second Close.
+	if err := sp.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	if err := sp.Append(makeSamples(2, 1)); !errors.Is(err, ErrSpoolClosed) {
+		t.Errorf("Append after Close = %v, want ErrSpoolClosed", err)
+	}
+	if _, err := sp.ReadNext(context.Background()); !errors.Is(err, ErrSpoolClosed) {
+		t.Errorf("ReadNext after Close = %v, want ErrSpoolClosed", err)
+	}
+	if err := sp.Ack(Batch{SegmentID: 1, NextOffset: 10}); !errors.Is(err, ErrSpoolClosed) {
+		t.Errorf("Ack after Close = %v, want ErrSpoolClosed", err)
+	}
+}
