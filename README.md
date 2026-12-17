@@ -138,6 +138,7 @@ go run ./cmd/agent
 Optionally pass `-config` or override settings inline:
 
 ```powershell
+go run ./cmd/agent -config ./pulse.yaml
 $env:PULSE_COLLECTION_INTERVAL="2s"; $env:PULSE_LOG_LEVEL="debug"; go run ./cmd/agent
 ```
 

@@ -22,7 +22,7 @@ test-race:
 	go test -race -count=1 ./...
 
 bench:
-	go test -run='^$$' -bench=. -benchmem ./internal/collector ./internal/sender ./internal/spool
+	go test -run='^$$' -bench . -benchmem ./internal/collector ./internal/sender ./internal/spool
 
 vet:
 	go vet ./...
