@@ -168,6 +168,26 @@ func TestLoadErrors(t *testing.T) {
 			hostnameFn: func() (string, error) { return "host-a", nil },
 		},
 		{
+			name:       "invalid spool max bytes int",
+			env:        map[string]string{"PULSE_SPOOL_MAX_BYTES": "abc"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid retry attempts int",
+			env:        map[string]string{"PULSE_RETRY_MAX_ATTEMPTS": "abc"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "non-positive remote write timeout",
+			env:        map[string]string{"PULSE_REMOTE_WRITE_TIMEOUT": "0s"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "non-positive retry initial backoff",
+			env:        map[string]string{"PULSE_RETRY_INITIAL_BACKOFF": "0s"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
 			name:       "malformed yaml",
 			yaml:       []byte("collection_interval: [unclosed"),
 			hostnameFn: func() (string, error) { return "host-a", nil },

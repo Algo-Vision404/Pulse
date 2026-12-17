@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -370,5 +373,51 @@ func TestRunAgentFailsOnInvalidMetricsAddr(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if err := runAgent(context.Background(), cfg, nil, sp, rwSender, metrics, logger); err == nil {
 		t.Fatal("expected error when internal metrics address is invalid, got nil")
+	}
+}
+
+func TestRunWithArgsCLIConfigAndErrors(t *testing.T) {
+	if err := runWithArgs(context.Background(), []string{"-unknown-flag"}, io.Discard, io.Discard); err == nil {
+		t.Fatal("expected error for unknown CLI flag")
+	}
+	if err := runWithArgs(context.Background(), []string{"-config", filepath.Join(t.TempDir(), "missing.yaml")}, io.Discard, io.Discard); err == nil {
+		t.Fatal("expected error for missing config file")
+	}
+
+	promSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer promSrv.Close()
+
+	spoolDir := filepath.ToSlash(filepath.Join(t.TempDir(), "spool"))
+	cfgPath := filepath.Join(t.TempDir(), "pulse.yaml")
+	yamlBody := fmt.Sprintf(`
+host_id: cli-test-host
+collection_interval: 5s
+log_level: info
+internal_listen_addr: 127.0.0.1:0
+remote_write_url: %s
+remote_write_timeout: 2s
+retry_initial_backoff: 10ms
+retry_max_backoff: 50ms
+retry_max_attempts: 1
+spool_dir: %s
+spool_max_bytes: 1048576
+`, promSrv.URL, spoolDir)
+	if err := os.WriteFile(cfgPath, []byte(yamlBody), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runWithArgs(ctx, []string{"-config", cfgPath}, io.Discard, io.Discard)
+	}()
+
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("runWithArgs returned error: %v", err)
 	}
 }
