@@ -2,11 +2,13 @@ package spool
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -535,5 +537,345 @@ func TestSpoolClosedAndBatchTooLargeErrors(t *testing.T) {
 	}
 	if err := sp.Ack(Batch{SegmentID: 1, NextOffset: 10}); !errors.Is(err, ErrSpoolClosed) {
 		t.Errorf("Ack after Close = %v, want ErrSpoolClosed", err)
+	}
+}
+
+type failingWriter struct {
+	n   int
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return w.n, w.err
+}
+
+func TestSpoolCodecErrorsAndHeaderValidation(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+
+	// Unknown metric type round-trips cleanly.
+	raw, err := encodeSamples([]collector.Sample{{
+		Name:      "custom_metric",
+		Type:      collector.MetricType("summary"),
+		Value:     42.5,
+		Timestamp: now,
+		Labels:    map[string]string{"host": "h1"},
+	}})
+	if err != nil {
+		t.Fatalf("encodeSamples unknown type: %v", err)
+	}
+	decoded, err := decodeSamples(raw)
+	if err != nil {
+		t.Fatalf("decodeSamples unknown type: %v", err)
+	}
+	if len(decoded) != 1 || decoded[0].Type != "" || decoded[0].Value != 42.5 {
+		t.Fatalf("unexpected decoded sample: %+v", decoded)
+	}
+
+	// encodeSamples bounds errors.
+	if _, err := encodeSamples([]collector.Sample{{Name: "", Timestamp: now}}); err == nil {
+		t.Fatal("expected error for empty metric name")
+	}
+	if _, err := encodeSamples([]collector.Sample{{Name: strings.Repeat("a", 65536), Timestamp: now}}); err == nil {
+		t.Fatal("expected error for oversized metric name")
+	}
+	if _, err := encodeSamples([]collector.Sample{{
+		Name:      "m",
+		Timestamp: now,
+		Labels:    map[string]string{strings.Repeat("k", 65536): "v"},
+	}}); err == nil {
+		t.Fatal("expected error for oversized label key")
+	}
+	if _, err := encodeSamples([]collector.Sample{{
+		Name:      "m",
+		Timestamp: now,
+		Labels:    map[string]string{"k": strings.Repeat("v", 65536)},
+	}}); err == nil {
+		t.Fatal("expected error for oversized label value")
+	}
+
+	// decodeSamples error paths.
+	if _, err := decodeSamples([]byte{1, 2, 3}); err == nil {
+		t.Fatal("expected error for short payload")
+	}
+	if _, err := decodeSamples(append(raw, 0x99)); err == nil {
+		t.Fatal("expected error for trailing bytes")
+	}
+	// Truncate at name length, body, label key, and label value boundaries.
+	for _, cut := range []int{5, 19, len(raw) - 8, len(raw) - 2} {
+		if _, err := decodeSamples(raw[:cut]); err == nil {
+			t.Fatalf("expected error for truncated payload at %d bytes", cut)
+		}
+	}
+
+	// parseRecordHeader error paths.
+	if _, err := parseRecordHeader([]byte("short")); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("short header = %v, want io.ErrUnexpectedEOF", err)
+	}
+	badMagic := make([]byte, recordHeaderSize)
+	copy(badMagic, "BAD!")
+	if _, err := parseRecordHeader(badMagic); err == nil {
+		t.Fatal("expected error for bad magic")
+	}
+	zeroLenFrame := buildRecordFrame(1, nil)
+	if _, err := parseRecordHeader(zeroLenFrame[:recordHeaderSize]); err == nil {
+		t.Fatal("expected error for zero payload length")
+	}
+	oversizedHdr := buildRecordFrame(1, []byte{1})
+	binary.BigEndian.PutUint32(oversizedHdr[8:12], maxBatchPayload+1)
+	if _, err := parseRecordHeader(oversizedHdr[:recordHeaderSize]); err == nil {
+		t.Fatal("expected error for header CRC mismatch after mutating payloadLen")
+	}
+}
+
+func TestSpoolRecoveryEdgeCasesAndHelpers(t *testing.T) {
+	// Open validation errors.
+	if _, err := Open(Options{Dir: "   "}); err == nil {
+		t.Fatal("expected error for empty spool dir")
+	}
+	fileAsDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(fileAsDir, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := Open(Options{Dir: fileAsDir}); err == nil {
+		t.Fatal("expected error when spool dir is a regular file")
+	}
+
+	// parseSegmentFilename and writeAll edge cases.
+	for _, bad := range []string{"other.wal", "seg-.wal", "seg-0000000000000000.wal", "seg-xyz.wal", "seg-1.tmp"} {
+		if _, ok := parseSegmentFilename(bad); ok {
+			t.Errorf("expected parseSegmentFilename(%q) to fail", bad)
+		}
+	}
+	if err := writeAll(failingWriter{n: 0, err: nil}, []byte("abc")); !errors.Is(err, io.ErrShortWrite) {
+		t.Errorf("writeAll(0, nil) = %v, want io.ErrShortWrite", err)
+	}
+	writeBoom := errors.New("disk full")
+	if err := writeAll(failingWriter{n: 0, err: writeBoom}, []byte("abc")); !errors.Is(err, writeBoom) {
+		t.Errorf("writeAll error = %v, want %v", err, writeBoom)
+	}
+
+	// Test with DisableSync: false (real sync path), non-segment dir entries, and corrupt payload decoding.
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "ignored-subdir"), 0o750); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("ignore"), 0o640); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	metrics := telemetry.NewMetrics()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sp, err := Open(Options{
+		Dir:             dir,
+		MaxBytes:        1024 * 1024,
+		SegmentMaxBytes: 1024,
+		DisableSync:     false,
+		Metrics:         metrics,
+		Logger:          logger,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	// Empty batch is a no-op; invalid sample fails encoding.
+	if err := sp.Append(nil); err != nil {
+		t.Fatalf("Append(nil) = %v", err)
+	}
+	if err := sp.Append([]collector.Sample{{Name: ""}}); err == nil {
+		t.Fatal("expected error for sample with empty name")
+	}
+
+	if err := sp.Append(makeSamples(1, 2)); err != nil {
+		t.Fatalf("Append(1): %v", err)
+	}
+	b1, err := sp.ReadNext(context.Background())
+	if err != nil {
+		t.Fatalf("ReadNext(1): %v", err)
+	}
+	if err := sp.Ack(b1); err != nil {
+		t.Fatalf("Ack(1): %v", err)
+	}
+	// Duplicate/stale ack is a no-op.
+	if err := sp.Ack(b1); err != nil {
+		t.Fatalf("stale Ack(1): %v", err)
+	}
+	if err := sp.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Append a frame whose payload CRC is valid, but whose payload fails decodeSamples,
+	// followed by a partial payload at the tail to exercise partial-payload tail truncation.
+	segPath := filepath.Join(dir, "seg-0000000000000001.wal")
+	corruptPayloadFrame := buildRecordFrame(2, []byte{0, 0, 0, 1, 0, 5, 'a'})
+	validTailFrame := buildRecordFrame(1, func() []byte {
+		b, _ := encodeSamples(makeSamples(2, 1))
+		return b
+	}())
+	partialPayloadFrame := validTailFrame[:recordHeaderSize+4]
+
+	f, err := os.OpenFile(segPath, os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := f.Write(corruptPayloadFrame); err != nil {
+		t.Fatalf("write corrupt payload frame: %v", err)
+	}
+	if _, err := f.Write(validTailFrame); err != nil {
+		t.Fatalf("write valid tail frame: %v", err)
+	}
+	if _, err := f.Write(partialPayloadFrame); err != nil {
+		t.Fatalf("write partial payload frame: %v", err)
+	}
+	_ = f.Close()
+
+	sp, err = Open(Options{
+		Dir:         dir,
+		MaxBytes:    1024 * 1024,
+		DisableSync: false,
+		Metrics:     metrics,
+		Logger:      logger,
+	})
+	if err != nil {
+		t.Fatalf("reopen after partial payload: %v", err)
+	}
+
+	b2, err := sp.ReadNext(context.Background())
+	if err != nil {
+		t.Fatalf("ReadNext(2): %v", err)
+	}
+	if b2.Samples[0].Value != 200 {
+		t.Fatalf("expected batch 2 (200), got %v", b2.Samples[0].Value)
+	}
+	if dropped := testutil.ToFloat64(metrics.SamplesDropped); dropped != 2 {
+		t.Errorf("SamplesDropped = %v, want 2", dropped)
+	}
+	_ = sp.Ack(b2)
+
+	// Pre-canceled context returns immediately.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := sp.ReadNext(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("ReadNext(canceled) = %v, want context.Canceled", err)
+	}
+
+	// Blocked ReadNext wakes up with ErrSpoolClosed on Close().
+	readErrCh := make(chan error, 1)
+	go func() {
+		_, err := sp.ReadNext(context.Background())
+		readErrCh <- err
+	}()
+	time.Sleep(20 * time.Millisecond)
+	if err := sp.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-readErrCh; !errors.Is(err, ErrSpoolClosed) {
+		t.Errorf("blocked ReadNext after Close = %v, want ErrSpoolClosed", err)
+	}
+}
+
+func TestSpoolAckStateRecoveryVariants(t *testing.T) {
+	// Variant 1: ack.state has valid magic/length but bad CRC -> fallback replay.
+	dir1 := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sp, err := Open(Options{Dir: dir1, MaxBytes: 1024 * 1024, DisableSync: true, Logger: logger})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := sp.Append(makeSamples(1, 1)); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	b1, err := sp.ReadNext(context.Background())
+	if err != nil {
+		t.Fatalf("ReadNext: %v", err)
+	}
+	_ = sp.Ack(b1)
+	_ = sp.Close()
+
+	ackPath := filepath.Join(dir1, ackFileName)
+	ackBytes, err := os.ReadFile(ackPath)
+	if err != nil {
+		t.Fatalf("ReadFile ack.state: %v", err)
+	}
+	ackBytes[len(ackBytes)-1] ^= 0xFF
+	if err := os.WriteFile(ackPath, ackBytes, 0o640); err != nil {
+		t.Fatalf("WriteFile ack.state: %v", err)
+	}
+
+	sp, err = Open(Options{Dir: dir1, MaxBytes: 1024 * 1024, DisableSync: true, Logger: logger})
+	if err != nil {
+		t.Fatalf("reopen bad ack CRC: %v", err)
+	}
+	replayed, err := sp.ReadNext(context.Background())
+	if err != nil || replayed.Samples[0].Value != 100 {
+		t.Fatalf("expected replay of batch 1, got %+v, err=%v", replayed, err)
+	}
+	_ = sp.Close()
+
+	// Variant 2: ackSegID > lastSeg.id (recreates next segment cleanly).
+	dir2 := t.TempDir()
+	sp2, err := Open(Options{Dir: dir2, MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("Open dir2: %v", err)
+	}
+	if err := sp2.Append(makeSamples(1, 1)); err != nil {
+		t.Fatalf("Append dir2: %v", err)
+	}
+	_ = sp2.Close()
+
+	// Write ack.state pointing to segment 5 while only segment 1 exists on disk.
+	spTmp := &DiskSpool{dir: dir2, readSegID: 5, readOffset: 0, disableSync: true}
+	if err := spTmp.saveAckStateLocked(); err != nil {
+		t.Fatalf("saveAckStateLocked: %v", err)
+	}
+
+	sp2, err = Open(Options{Dir: dir2, MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("reopen ackSegID > lastSeg.id: %v", err)
+	}
+	_ = sp2.Close()
+
+	if _, err := os.Stat(filepath.Join(dir2, "seg-0000000000000005.wal")); err != nil {
+		t.Errorf("expected recreated segment 5: %v", err)
+	}
+
+	// Variant 3: ackOffset out of bounds (> seg.size) resets readOffset to 0.
+	dir3 := t.TempDir()
+	sp3, err := Open(Options{Dir: dir3, MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("Open dir3: %v", err)
+	}
+	if err := sp3.Append(makeSamples(1, 1)); err != nil {
+		t.Fatalf("Append dir3: %v", err)
+	}
+	_ = sp3.Close()
+
+	spTmp3 := &DiskSpool{dir: dir3, readSegID: 1, readOffset: 999999, disableSync: true}
+	if err := spTmp3.saveAckStateLocked(); err != nil {
+		t.Fatalf("saveAckStateLocked dir3: %v", err)
+	}
+	sp3, err = Open(Options{Dir: dir3, MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("reopen out-of-bounds offset: %v", err)
+	}
+	defer sp3.Close()
+
+	b3, err := sp3.ReadNext(context.Background())
+	if err != nil || b3.Samples[0].Value != 100 {
+		t.Fatalf("expected batch 1 replay on out-of-bounds ackOffset, got %+v, err=%v", b3, err)
+	}
+
+	// Variant 4: empty segment dir with existing ack.state resumes at ackSegID.
+	dir4 := t.TempDir()
+	spTmp4 := &DiskSpool{dir: dir4, readSegID: 7, readOffset: 0, disableSync: true}
+	if err := spTmp4.saveAckStateLocked(); err != nil {
+		t.Fatalf("saveAckStateLocked dir4: %v", err)
+	}
+	sp4, err := Open(Options{Dir: dir4, MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("Open dir4: %v", err)
+	}
+	defer sp4.Close()
+	if _, err := os.Stat(filepath.Join(dir4, "seg-0000000000000007.wal")); err != nil {
+		t.Errorf("expected initial segment 7 from ack.state: %v", err)
 	}
 }

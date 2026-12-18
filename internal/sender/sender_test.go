@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -273,5 +274,97 @@ func TestPermanentErrorFormattingAndUnwrap(t *testing.T) {
 	}
 	if !errors.Is(e2, ErrPermanent) || !errors.Is(e2, inner) {
 		t.Error("expected e2 to unwrap to both ErrPermanent and inner")
+	}
+
+	e3 := &PermanentError{StatusCode: http.StatusForbidden}
+	if e3.Error() != "permanent remote write error (status 403)" {
+		t.Errorf("unexpected PermanentError(no body).Error(): %q", e3.Error())
+	}
+	e4 := &PermanentError{}
+	if e4.Error() != ErrPermanent.Error() {
+		t.Errorf("unexpected empty PermanentError.Error(): %q", e4.Error())
+	}
+}
+
+func TestRemoteWriteSenderValidationAndEdgeCases(t *testing.T) {
+	if _, err := NewRemoteWriteSender(Options{Endpoint: "   "}); err == nil {
+		t.Fatal("expected error for empty endpoint")
+	}
+
+	// Empty sample batch is a no-op.
+	s, err := NewRemoteWriteSender(Options{
+		Endpoint:       "http://127.0.0.1:9090/api/v1/write",
+		InitialBackoff: 50 * time.Millisecond,
+		MaxBackoff:     10 * time.Millisecond, // clamped up to InitialBackoff
+		MaxAttempts:    3,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+	if s.maxBackoff != 50*time.Millisecond {
+		t.Errorf("maxBackoff = %s, want 50ms", s.maxBackoff)
+	}
+	if err := s.Send(context.Background(), nil); err != nil {
+		t.Fatalf("Send(nil) = %v, want nil", err)
+	}
+
+	// Pre-canceled context returns ctx.Err() before sending.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.Send(canceledCtx, sampleBatch()); !errors.Is(err, context.Canceled) {
+		t.Errorf("Send(canceled) = %v, want context.Canceled", err)
+	}
+
+	// Invalid request URL fails permanently during request construction.
+	badSender, err := NewRemoteWriteSender(Options{
+		Endpoint: "http://127.0.0.1\x7f/write",
+		Metrics:  telemetry.NewMetrics(),
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender(bad url): %v", err)
+	}
+	if err := badSender.Send(context.Background(), sampleBatch()); !errors.Is(err, ErrPermanent) {
+		t.Errorf("Send(bad url) = %v, want ErrPermanent", err)
+	}
+
+	// Unexpected 3xx status is treated as transient and sleep errors abort retries.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusMultipleChoices)
+	}))
+	defer srv.Close()
+
+	sleepCancel := errors.New("sleep interrupted")
+	s300, err := NewRemoteWriteSender(Options{
+		Endpoint:       srv.URL,
+		InitialBackoff: 10 * time.Millisecond,
+		MaxBackoff:     15 * time.Millisecond,
+		MaxAttempts:    4,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		SleepFn: func(context.Context, time.Duration) error {
+			return sleepCancel
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender(300): %v", err)
+	}
+	if err := s300.Send(context.Background(), sampleBatch()); !errors.Is(err, sleepCancel) {
+		t.Errorf("Send(300) = %v, want sleepCancel", err)
+	}
+
+	// Verify nextWait ceiling clamp, parseRetryAfter invalid inputs, fullJitter(0), and sleepWithContext(0).
+	if w := s300.nextWait(5, 0); w > 15*time.Millisecond {
+		t.Errorf("nextWait(5, 0) = %s, want <= 15ms", w)
+	}
+	for _, raw := range []string{"", "0", "-5", "abc"} {
+		if d := parseRetryAfter(raw); d != 0 {
+			t.Errorf("parseRetryAfter(%q) = %s, want 0", raw, d)
+		}
+	}
+	if j := fullJitter(0); j != 0 {
+		t.Errorf("fullJitter(0) = %s, want 0", j)
+	}
+	if err := sleepWithContext(context.Background(), 0); err != nil {
+		t.Errorf("sleepWithContext(0) = %v, want nil", err)
 	}
 }

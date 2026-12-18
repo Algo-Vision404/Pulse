@@ -192,6 +192,46 @@ func TestLoadErrors(t *testing.T) {
 			yaml:       []byte("collection_interval: [unclosed"),
 			hostnameFn: func() (string, error) { return "host-a", nil },
 		},
+		{
+			name:       "invalid yaml collection_interval",
+			yaml:       []byte("collection_interval: bad"),
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid yaml log_level",
+			yaml:       []byte("log_level: trace"),
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid yaml remote_write_timeout",
+			yaml:       []byte("remote_write_timeout: bad"),
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid yaml retry_initial_backoff",
+			yaml:       []byte("retry_initial_backoff: bad"),
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid yaml retry_max_backoff",
+			yaml:       []byte("retry_max_backoff: bad"),
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid env remote_write_timeout",
+			env:        map[string]string{"PULSE_REMOTE_WRITE_TIMEOUT": "bad"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid env retry_initial_backoff",
+			env:        map[string]string{"PULSE_RETRY_INITIAL_BACKOFF": "bad"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
+		{
+			name:       "invalid env retry_max_backoff",
+			env:        map[string]string{"PULSE_RETRY_MAX_BACKOFF": "bad"},
+			hostnameFn: func() (string, error) { return "host-a", nil },
+		},
 	}
 
 	for _, tc := range tests {
@@ -200,6 +240,46 @@ func TestLoadErrors(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestConfigEnvAllFieldsAndValidate(t *testing.T) {
+	cfg, err := LoadFromSources(
+		nil,
+		mapLookup(map[string]string{
+			"PULSE_HOST_ID":               "env-all",
+			"PULSE_LOG_LEVEL":             "error",
+			"PULSE_INTERNAL_LISTEN_ADDR":  "127.0.0.1:9999",
+			"PULSE_REMOTE_WRITE_URL":      "https://prom.example.com/write",
+			"PULSE_REMOTE_WRITE_TIMEOUT":  "15s",
+			"PULSE_RETRY_INITIAL_BACKOFF": "2s",
+			"PULSE_RETRY_MAX_BACKOFF":     "45s",
+			"PULSE_SPOOL_DIR":             "/tmp/pulse-spool",
+			"PULSE_SPOOL_MAX_BYTES":       "2048",
+			"PULSE_RETRY_MAX_ATTEMPTS":    "0",
+		}),
+		func() (string, error) { return "ignored", nil },
+	)
+	if err != nil {
+		t.Fatalf("LoadFromSources: %v", err)
+	}
+	if cfg.LogLevel != slog.LevelError || cfg.InternalListenAddr != "127.0.0.1:9999" ||
+		cfg.RemoteWriteURL != "https://prom.example.com/write" || cfg.RemoteWriteTimeout != 15*time.Second ||
+		cfg.RetryInitialBackoff != 2*time.Second || cfg.RetryMaxBackoff != 45*time.Second ||
+		cfg.SpoolDir != "/tmp/pulse-spool" || cfg.SpoolMaxBytes != 2048 {
+		t.Fatalf("unexpected env config: %+v", cfg)
+	}
+
+	badListen := cfg
+	badListen.InternalListenAddr = "   "
+	if err := badListen.Validate(); err == nil {
+		t.Error("expected Validate error for empty InternalListenAddr")
+	}
+
+	badSpoolDir := cfg
+	badSpoolDir.SpoolDir = " "
+	if err := badSpoolDir.Validate(); err == nil {
+		t.Error("expected Validate error for empty SpoolDir")
 	}
 }
 
