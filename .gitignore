@@ -8,6 +8,7 @@ pulse.exe
 *.out
 
 # Coverage and profiling artifacts
+coverage
 coverage.out
 coverage.html
 *.prof
