@@ -18,7 +18,7 @@ Pulse must reliably deliver Linux host metrics from edge/compute hosts to Promet
 
 ## Consequences: At-Least-Once Delivery & Duplicate Samples
 
-Because Remote Write 1.0 has no distributed two-phase commit between Prometheus ingestion and the client acknowledgment, Pulse provides **at-least-once** delivery (once paired with the Phase 5 disk spool), not exactly-once:
+Because Remote Write 1.0 has no distributed two-phase commit between Prometheus ingestion and the client acknowledgment, Pulse provides **at-least-once** delivery (paired with its local segmented disk spool in `internal/spool`), not exactly-once:
 
 - **Duplicate scenario**: If Prometheus writes a batch to its TSDB/WAL and the network connection drops or Pulse crashes before reading the `2xx` HTTP response, Pulse treats the batch as unacknowledged and replays it on recovery.
 - **Prometheus behavior**: Modern Prometheus handles identical duplicate samples `(series, timestamp, identical value)` idempotently during ingestion/compaction, while genuinely conflicting values at the exact same timestamp may be rejected (`out of order` / `duplicate sample for timestamp`) unless within configured out-of-order rules.

@@ -6,12 +6,16 @@ on:
   pull_request:
     branches: [main, master]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
 jobs:
   test:
-    name: Go Test & Vet
+    name: Go Test, Vet & Build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -38,6 +42,9 @@ jobs:
       - name: Run unit tests with race detector
         run: go test -race -v -count=1 ./...
 
+      - name: Smoke-check benchmarks
+        run: go test -run='^$' -bench=. -benchtime=1x ./internal/collector ./internal/sender ./internal/spool
+
       - name: Build Linux binary
         run: GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o bin/pulse-linux-amd64 ./cmd/agent
 
@@ -58,3 +65,15 @@ jobs:
         uses: golangci/golangci-lint-action@v7
         with:
           version: v2.1.6
+
+  promtool:
+    name: Prometheus Config & Alert Rules
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Prometheus config and alert tests
+        run: |
+          docker run --rm --entrypoint promtool -v "${{ github.workspace }}/deploy/prometheus:/etc/prometheus:ro" prom/prometheus:v3.2.1 check config /etc/prometheus/prometheus.yml
+          docker run --rm --entrypoint promtool -v "${{ github.workspace }}/deploy/prometheus:/etc/prometheus:ro" prom/prometheus:v3.2.1 test rules /etc/prometheus/alerts_test.yml
