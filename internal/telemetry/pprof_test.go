@@ -2,6 +2,8 @@ package telemetry
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -46,8 +48,9 @@ func TestServePprofGracefulShutdown(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	done := make(chan error, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	go func() {
-		done <- ServePprof(ctx, "127.0.0.1:0", nil)
+		done <- ServePprof(ctx, "127.0.0.1:0", logger)
 	}()
 
 	time.Sleep(30 * time.Millisecond)

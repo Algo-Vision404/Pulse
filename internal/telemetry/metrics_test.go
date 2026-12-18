@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -69,8 +70,9 @@ func TestServeMetricsGracefulShutdown(t *testing.T) {
 	m := NewMetrics()
 
 	done := make(chan error, 1)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	go func() {
-		done <- ServeMetrics(ctx, "127.0.0.1:0", m, nil)
+		done <- ServeMetrics(ctx, "127.0.0.1:0", m, logger)
 	}()
 
 	time.Sleep(30 * time.Millisecond)

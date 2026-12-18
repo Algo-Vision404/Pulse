@@ -552,23 +552,31 @@ func (w failingWriter) Write([]byte) (int, error) {
 func TestSpoolCodecErrorsAndHeaderValidation(t *testing.T) {
 	now := time.Unix(1700000000, 0).UTC()
 
-	// Unknown metric type round-trips cleanly.
-	raw, err := encodeSamples([]collector.Sample{{
-		Name:      "custom_metric",
-		Type:      collector.MetricType("summary"),
-		Value:     42.5,
-		Timestamp: now,
-		Labels:    map[string]string{"host": "h1"},
-	}})
+	// Unknown and counter metric types round-trip cleanly.
+	raw, err := encodeSamples([]collector.Sample{
+		{
+			Name:      "custom_metric",
+			Type:      collector.MetricType("summary"),
+			Value:     42.5,
+			Timestamp: now,
+			Labels:    map[string]string{"host": "h1"},
+		},
+		{
+			Name:      "custom_counter",
+			Type:      collector.MetricCounter,
+			Value:     99,
+			Timestamp: now,
+		},
+	})
 	if err != nil {
-		t.Fatalf("encodeSamples unknown type: %v", err)
+		t.Fatalf("encodeSamples unknown/counter types: %v", err)
 	}
 	decoded, err := decodeSamples(raw)
 	if err != nil {
-		t.Fatalf("decodeSamples unknown type: %v", err)
+		t.Fatalf("decodeSamples unknown/counter types: %v", err)
 	}
-	if len(decoded) != 1 || decoded[0].Type != "" || decoded[0].Value != 42.5 {
-		t.Fatalf("unexpected decoded sample: %+v", decoded)
+	if len(decoded) != 2 || decoded[0].Type != "" || decoded[0].Value != 42.5 || decoded[1].Type != collector.MetricCounter {
+		t.Fatalf("unexpected decoded samples: %+v", decoded)
 	}
 
 	// encodeSamples bounds errors.
@@ -877,5 +885,33 @@ func TestSpoolAckStateRecoveryVariants(t *testing.T) {
 	defer sp4.Close()
 	if _, err := os.Stat(filepath.Join(dir4, "seg-0000000000000007.wal")); err != nil {
 		t.Errorf("expected initial segment 7 from ack.state: %v", err)
+	}
+
+	// Variant 5: resync header scan across >4096 bytes of mid-segment corruption.
+	dir5 := t.TempDir()
+	sp5, err := Open(Options{Dir: dir5, MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("Open dir5: %v", err)
+	}
+	_ = sp5.Close()
+
+	seg5 := filepath.Join(dir5, "seg-0000000000000001.wal")
+	garbage := make([]byte, 5000)
+	copy(garbage[100:], "PLS\x01badheader") // false magic candidate to force scan past 4096-byte chunk
+	validPayload, _ := encodeSamples(makeSamples(9, 1))
+	validFrame := buildRecordFrame(1, validPayload)
+	if err := os.WriteFile(seg5, append(garbage, validFrame...), 0o640); err != nil {
+		t.Fatalf("WriteFile seg5: %v", err)
+	}
+
+	sp5, err = Open(Options{Dir: dir5, MaxBytes: 1024 * 1024, DisableSync: true, Logger: logger})
+	if err != nil {
+		t.Fatalf("reopen dir5: %v", err)
+	}
+	defer sp5.Close()
+
+	b5, err := sp5.ReadNext(context.Background())
+	if err != nil || b5.Samples[0].Value != 900 {
+		t.Fatalf("expected batch 9 (900) after multi-chunk resync, got %+v, err=%v", b5, err)
 	}
 }

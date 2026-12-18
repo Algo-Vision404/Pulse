@@ -352,9 +352,12 @@ func TestRemoteWriteSenderValidationAndEdgeCases(t *testing.T) {
 		t.Errorf("Send(300) = %v, want sleepCancel", err)
 	}
 
-	// Verify nextWait ceiling clamp, parseRetryAfter invalid inputs, fullJitter(0), and sleepWithContext(0).
+	// Verify nextWait ceiling clamp, uncapped Retry-After, parseRetryAfter invalid inputs, fullJitter(0), and sleepWithContext(0).
 	if w := s300.nextWait(5, 0); w > 15*time.Millisecond {
 		t.Errorf("nextWait(5, 0) = %s, want <= 15ms", w)
+	}
+	if w := s300.nextWait(1, 12*time.Millisecond); w < 12*time.Millisecond || w > 15*time.Millisecond {
+		t.Errorf("nextWait(1, 12ms) = %s, want in [12ms, 15ms]", w)
 	}
 	for _, raw := range []string{"", "0", "-5", "abc"} {
 		if d := parseRetryAfter(raw); d != 0 {
@@ -366,5 +369,21 @@ func TestRemoteWriteSenderValidationAndEdgeCases(t *testing.T) {
 	}
 	if err := sleepWithContext(context.Background(), 0); err != nil {
 		t.Errorf("sleepWithContext(0) = %v, want nil", err)
+	}
+
+	// Invalid sample fails EncodeWriteRequest inside Send and increments SamplesRejected.
+	badSampleMetrics := telemetry.NewMetrics()
+	sReject, err := NewRemoteWriteSender(Options{
+		Endpoint: srv.URL,
+		Metrics:  badSampleMetrics,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender: %v", err)
+	}
+	if err := sReject.Send(context.Background(), []collector.Sample{{Name: ""}}); !errors.Is(err, ErrPermanent) {
+		t.Errorf("Send(invalid sample) = %v, want ErrPermanent", err)
+	}
+	if got := testutil.ToFloat64(badSampleMetrics.SamplesRejected); got != 1 {
+		t.Errorf("SamplesRejected = %v, want 1", got)
 	}
 }

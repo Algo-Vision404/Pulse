@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -419,5 +420,82 @@ spool_max_bytes: 1048576
 
 	if err := <-errCh; err != nil {
 		t.Fatalf("runWithArgs returned error: %v", err)
+	}
+}
+
+type transientFailSender struct {
+	err error
+}
+
+func (s transientFailSender) Send(context.Context, []collector.Sample) error {
+	return s.err
+}
+
+func TestCollectAndPersistAndDeliveryLoopEdgeCases(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	metrics := telemetry.NewMetrics()
+
+	sp, err := spool.Open(spool.Options{
+		Dir:         t.TempDir(),
+		MaxBytes:    1024 * 1024,
+		DisableSync: true,
+		Metrics:     metrics,
+	})
+	if err != nil {
+		t.Fatalf("spool.Open: %v", err)
+	}
+
+	// Failing collector produces 0 samples and increments CollectorFailures.
+	collectAndPersist(context.Background(), time.Second, []collector.Collector{failingCollector{name: "failing"}}, sp, metrics, logger)
+	if got := testutil.ToFloat64(metrics.CollectorFailures.WithLabelValues("failing")); got != 1 {
+		t.Errorf("CollectorFailures = %v, want 1", got)
+	}
+
+	// Append error when spool is closed is logged and handled without panic.
+	_ = sp.Close()
+	collectAndPersist(context.Background(), time.Second, []collector.Collector{collector.NewMemoryCollector("h1")}, sp, metrics, logger)
+
+	// runDeliveryLoop with idleRetryPause <= 0 cancels cleanly during retry wait.
+	sp2, err := spool.Open(spool.Options{
+		Dir:         t.TempDir(),
+		MaxBytes:    1024 * 1024,
+		DisableSync: true,
+	})
+	if err != nil {
+		t.Fatalf("spool.Open(2): %v", err)
+	}
+	defer sp2.Close()
+
+	sample := collector.NewSample(collector.MetricCPUUtilizationPercent, collector.MetricGauge, 10, time.Now().UTC(), "h1", nil)
+	if err := sp2.Append([]collector.Sample{sample}); err != nil {
+		t.Fatalf("sp2.Append: %v", err)
+	}
+
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		runDeliveryLoop(loopCtx, sp2, transientFailSender{err: errors.New("backend down")}, 0, logger)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancelLoop()
+	select {
+	case <-loopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runDeliveryLoop did not exit on context cancel")
+	}
+
+	// runWithArgs fails cleanly when spool_dir cannot be opened.
+	fileAsDir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(fileAsDir, []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "bad-spool.yaml")
+	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("host_id: h1\nspool_dir: %s\n", filepath.ToSlash(fileAsDir))), 0o600); err != nil {
+		t.Fatalf("WriteFile cfg: %v", err)
+	}
+	if err := runWithArgs(context.Background(), []string{"-config", cfgPath}, io.Discard, io.Discard); err == nil {
+		t.Fatal("expected runWithArgs error when spool_dir is a file")
 	}
 }
