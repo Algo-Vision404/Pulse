@@ -346,6 +346,7 @@ func TestSpoolEnforcesMaxBytesByEvictingOldest(t *testing.T) {
 
 func TestSpoolCorruptAckStateFallsBackToReplay(t *testing.T) {
 	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	sp, err := Open(Options{
 		Dir:         dir,
 		MaxBytes:    1024 * 1024,
@@ -373,6 +374,7 @@ func TestSpoolCorruptAckStateFallsBackToReplay(t *testing.T) {
 		Dir:         dir,
 		MaxBytes:    1024 * 1024,
 		DisableSync: true,
+		Logger:      logger,
 	})
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
@@ -608,8 +610,8 @@ func TestSpoolCodecErrorsAndHeaderValidation(t *testing.T) {
 	if _, err := decodeSamples(append(raw, 0x99)); err == nil {
 		t.Fatal("expected error for trailing bytes")
 	}
-	// Truncate at name length, body, label key, and label value boundaries.
-	for _, cut := range []int{5, 19, len(raw) - 8, len(raw) - 2} {
+	// Truncate at every byte offset to exercise name, body, label key, and label value EOF checks.
+	for cut := 4; cut < len(raw); cut++ {
 		if _, err := decodeSamples(raw[:cut]); err == nil {
 			t.Fatalf("expected error for truncated payload at %d bytes", cut)
 		}
@@ -1017,7 +1019,8 @@ func TestSpoolAckStateRecoveryVariants(t *testing.T) {
 
 func TestSpoolReadNextAndReadRecordGuards(t *testing.T) {
 	dir := t.TempDir()
-	sp, err := Open(Options{Dir: dir, MaxBytes: 1024 * 1024, SegmentMaxBytes: 100, DisableSync: true})
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	sp, err := Open(Options{Dir: dir, MaxBytes: 1024 * 1024, SegmentMaxBytes: 100, DisableSync: true, Logger: logger})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -1101,5 +1104,68 @@ func TestSpoolReadNextAndReadRecordGuards(t *testing.T) {
 	}
 	if got := sp.countSamplesFromOffset(badSeg, 0, recordHeaderSize+10); got != 0 {
 		t.Errorf("countSamplesFromOffset(corrupt) = %d, want 0", got)
+	}
+	// Valid header whose payload extends past size breaks cleanly in countSamplesFromOffset.
+	validHdrFrame := buildRecordFrame(2, []byte("0123456789"))
+	if err := os.WriteFile(badSeg, validHdrFrame[:recordHeaderSize+3], 0o640); err != nil {
+		t.Fatalf("WriteFile short payload badSeg: %v", err)
+	}
+	if got := sp.countSamplesFromOffset(badSeg, 0, recordHeaderSize+3); got != 0 {
+		t.Errorf("countSamplesFromOffset(short payload) = %d, want 0", got)
+	}
+
+	// dropFrontSegmentAsAckedLocked is a no-op when <= 1 segment exists.
+	sp.mu.Lock()
+	sp.segments = sp.segments[:1]
+	if err := sp.dropFrontSegmentAsAckedLocked(); err != nil {
+		t.Errorf("dropFrontSegmentAsAckedLocked(1 seg) = %v, want nil", err)
+	}
+	sp.mu.Unlock()
+
+	// Partial header (< recordHeaderSize) at segment tail is truncated during recovery.
+	dirPartialHdr := t.TempDir()
+	spPartial, err := Open(Options{Dir: dirPartialHdr, MaxBytes: 1024 * 1024, DisableSync: true, Logger: logger})
+	if err != nil {
+		t.Fatalf("Open dirPartialHdr: %v", err)
+	}
+	if err := spPartial.Append(makeSamples(1, 1)); err != nil {
+		t.Fatalf("Append dirPartialHdr: %v", err)
+	}
+	validSize := spPartial.TotalBytes()
+	_ = spPartial.Close()
+
+	segPartial := filepath.Join(dirPartialHdr, "seg-0000000000000001.wal")
+	fPartial, err := os.OpenFile(segPartial, os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatalf("OpenFile segPartial: %v", err)
+	}
+	_, _ = fPartial.Write([]byte("PLS\x01abc")) // 7 bytes < recordHeaderSize
+	_ = fPartial.Close()
+
+	spPartial, err = Open(Options{Dir: dirPartialHdr, MaxBytes: 1024 * 1024, DisableSync: true, Logger: logger})
+	if err != nil {
+		t.Fatalf("reopen dirPartialHdr: %v", err)
+	}
+	if spPartial.TotalBytes() != validSize {
+		t.Errorf("TotalBytes after partial header truncation = %d, want %d", spPartial.TotalBytes(), validSize)
+	}
+	_ = spPartial.Close()
+
+	// readRecordFromFile with corrupt header and no subsequent valid header advances to seg.size.
+	corruptNoNext := filepath.Join(dir, "corrupt-no-next.wal")
+	if err := os.WriteFile(corruptNoNext, make([]byte, recordHeaderSize+5), 0o640); err != nil {
+		t.Fatalf("WriteFile corruptNoNext: %v", err)
+	}
+	fBad, err := os.Open(corruptNoNext)
+	if err != nil {
+		t.Fatalf("Open corruptNoNext: %v", err)
+	}
+	sp.mu.Lock()
+	sp.readOffset = 0
+	_, advBad, okBad, errBad := sp.readRecordFromFile(fBad, segmentMeta{id: 1, path: corruptNoNext, size: recordHeaderSize + 5})
+	sp.mu.Unlock()
+	_ = fBad.Close()
+	if errBad != nil || !advBad || okBad {
+		t.Errorf("corrupt-no-next readRecordFromFile = (%v, %v, %v), want (true, false, nil)", advBad, okBad, errBad)
 	}
 }

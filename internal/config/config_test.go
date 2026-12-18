@@ -327,4 +327,16 @@ func TestLoadFromFileAndEnvConfigPath(t *testing.T) {
 	if cfgWarn.HostID != "fallback-host" || cfgWarn.LogLevel != slog.LevelWarn {
 		t.Errorf("unexpected config for whitespace host / warning level: %+v", cfgWarn)
 	}
+
+	cfgInfo, err := LoadFromSources(
+		nil,
+		mapLookup(map[string]string{"PULSE_LOG_LEVEL": "info"}),
+		func() (string, error) { return "info-host", nil },
+	)
+	if err != nil {
+		t.Fatalf("LoadFromSources(info): %v", err)
+	}
+	if cfgInfo.LogLevel != slog.LevelInfo {
+		t.Errorf("LogLevel = %v, want info", cfgInfo.LogLevel)
+	}
 }

@@ -535,6 +535,25 @@ func TestCollectAndPersistAndDeliveryLoopEdgeCases(t *testing.T) {
 	}
 	loopCtx5, cancelLoop5 := context.WithCancel(context.Background())
 	runDeliveryLoop(loopCtx5, sp5, closeSpoolSender{sp: sp5, err: errors.New("transient fail"), cancel: cancelLoop5}, time.Second, logger)
+
+	// runAgent logs pprof server error without aborting the agent when pprof addr is invalid.
+	pprofErrCtx, cancelPprofErr := context.WithCancel(context.Background())
+	pprofDone := make(chan error, 1)
+	go func() {
+		pprofDone <- runAgent(pprofErrCtx, config.Config{
+			HostID:              "pprof-fail-host",
+			CollectionInterval:  5 * time.Second,
+			InternalListenAddr:  "127.0.0.1:0",
+			PprofListenAddr:     "127.0.0.1:-1",
+			RemoteWriteURL:      "http://127.0.0.1:9090/api/v1/write",
+			RetryInitialBackoff: 10 * time.Millisecond,
+		}, nil, sp5, closeSpoolSender{sp: sp5, err: nil, cancel: func() {}}, metrics, logger)
+	}()
+	time.Sleep(40 * time.Millisecond)
+	cancelPprofErr()
+	if err := <-pprofDone; err != nil {
+		t.Errorf("runAgent with invalid pprof addr returned error: %v", err)
+	}
 }
 
 type closeSpoolSender struct {
