@@ -523,6 +523,18 @@ func TestCollectAndPersistAndDeliveryLoopEdgeCases(t *testing.T) {
 	}
 	loopCtx4, cancelLoop4 := context.WithCancel(context.Background())
 	runDeliveryLoop(loopCtx4, sp4, closeSpoolSender{sp: sp4, err: sender.ErrPermanent, cancel: cancelLoop4}, 10*time.Millisecond, logger)
+
+	// runDeliveryLoop exits immediately if ctx is canceled during a transient Send failure.
+	sp5, err := spool.Open(spool.Options{Dir: t.TempDir(), MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("spool.Open(5): %v", err)
+	}
+	defer sp5.Close()
+	if err := sp5.Append([]collector.Sample{sample}); err != nil {
+		t.Fatalf("sp5.Append: %v", err)
+	}
+	loopCtx5, cancelLoop5 := context.WithCancel(context.Background())
+	runDeliveryLoop(loopCtx5, sp5, closeSpoolSender{sp: sp5, err: errors.New("transient fail"), cancel: cancelLoop5}, time.Second, logger)
 }
 
 type closeSpoolSender struct {

@@ -1079,4 +1079,27 @@ func TestSpoolReadNextAndReadRecordGuards(t *testing.T) {
 	if errEmpty != nil || hasEmpty {
 		t.Errorf("empty segments readNextLocked = (%v, %v), want (false, nil)", hasEmpty, errEmpty)
 	}
+
+	// ReadNext returns an error if the target segment file disappears.
+	sp.mu.Lock()
+	sp.segments[0].path = filepath.Join(dir, "does-not-exist.wal")
+	sp.mu.Unlock()
+	if _, err := sp.ReadNext(context.Background()); err == nil {
+		t.Error("expected ReadNext error when segment file is missing")
+	}
+
+	// countSamplesFromOffset handles startOffset >= size, missing files, and corrupt headers cleanly.
+	if got := sp.countSamplesFromOffset(filepath.Join(dir, "missing.wal"), 0, 100); got != 0 {
+		t.Errorf("countSamplesFromOffset(missing) = %d, want 0", got)
+	}
+	if got := sp.countSamplesFromOffset(filepath.Join(dir, "missing.wal"), 100, 100); got != 0 {
+		t.Errorf("countSamplesFromOffset(start>=size) = %d, want 0", got)
+	}
+	badSeg := filepath.Join(dir, "corrupt-count.wal")
+	if err := os.WriteFile(badSeg, make([]byte, recordHeaderSize+10), 0o640); err != nil {
+		t.Fatalf("WriteFile badSeg: %v", err)
+	}
+	if got := sp.countSamplesFromOffset(badSeg, 0, recordHeaderSize+10); got != 0 {
+		t.Errorf("countSamplesFromOffset(corrupt) = %d, want 0", got)
+	}
 }

@@ -311,4 +311,20 @@ func TestLoadFromFileAndEnvConfigPath(t *testing.T) {
 	if _, err := Load(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
 		t.Fatal("expected error for missing config file, got nil")
 	}
+
+	// Whitespace-only env var is ignored and "warning" alias maps to slog.LevelWarn.
+	cfgWarn, err := LoadFromSources(
+		nil,
+		mapLookup(map[string]string{
+			"PULSE_HOST_ID":   "   ",
+			"PULSE_LOG_LEVEL": "warning",
+		}),
+		func() (string, error) { return "fallback-host", nil },
+	)
+	if err != nil {
+		t.Fatalf("LoadFromSources(warning): %v", err)
+	}
+	if cfgWarn.HostID != "fallback-host" || cfgWarn.LogLevel != slog.LevelWarn {
+		t.Errorf("unexpected config for whitespace host / warning level: %+v", cfgWarn)
+	}
 }

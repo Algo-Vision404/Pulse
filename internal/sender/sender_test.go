@@ -386,4 +386,25 @@ func TestRemoteWriteSenderValidationAndEdgeCases(t *testing.T) {
 	if got := testutil.ToFloat64(badSampleMetrics.SamplesRejected); got != 1 {
 		t.Errorf("SamplesRejected = %v, want 1", got)
 	}
+
+	// Context canceled while sendOnce is in-flight returns ctx.Err() without sleeping.
+	inFlightCtx, cancelInFlight := context.WithCancel(context.Background())
+	srvCancel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cancelInFlight()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srvCancel.Close()
+
+	sInFlight, err := NewRemoteWriteSender(Options{
+		Endpoint:       srvCancel.URL,
+		InitialBackoff: time.Second,
+		MaxBackoff:     time.Second,
+		MaxAttempts:    3,
+	})
+	if err != nil {
+		t.Fatalf("NewRemoteWriteSender(inFlight): %v", err)
+	}
+	if err := sInFlight.Send(inFlightCtx, sampleBatch()); !errors.Is(err, context.Canceled) {
+		t.Errorf("Send(canceled in-flight) = %v, want context.Canceled", err)
+	}
 }
