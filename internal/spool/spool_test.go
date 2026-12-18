@@ -986,4 +986,97 @@ func TestSpoolAckStateRecoveryVariants(t *testing.T) {
 		t.Fatalf("reopen dir7: %v", err)
 	}
 	defer sp7.Close()
+
+	// Variant 8: stale ackSegID < segs[0].id falls back to segs[0].
+	dir8 := t.TempDir()
+	sp8, err := Open(Options{Dir: dir8, MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("Open dir8: %v", err)
+	}
+	if err := sp8.Append(makeSamples(1, 1)); err != nil {
+		t.Fatalf("Append dir8: %v", err)
+	}
+	_ = sp8.Close()
+	if err := os.Rename(filepath.Join(dir8, "seg-0000000000000001.wal"), filepath.Join(dir8, "seg-0000000000000003.wal")); err != nil {
+		t.Fatalf("Rename seg dir8: %v", err)
+	}
+	spTmp8 := &DiskSpool{dir: dir8, readSegID: 1, readOffset: 50, disableSync: true}
+	if err := spTmp8.saveAckStateLocked(); err != nil {
+		t.Fatalf("saveAckStateLocked dir8: %v", err)
+	}
+	sp8, err = Open(Options{Dir: dir8, MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("reopen dir8: %v", err)
+	}
+	defer sp8.Close()
+	b8, err := sp8.ReadNext(context.Background())
+	if err != nil || b8.Samples[0].Value != 100 {
+		t.Fatalf("expected replay from seg 3, got %+v, err=%v", b8, err)
+	}
+}
+
+func TestSpoolReadNextAndReadRecordGuards(t *testing.T) {
+	dir := t.TempDir()
+	sp, err := Open(Options{Dir: dir, MaxBytes: 1024 * 1024, SegmentMaxBytes: 100, DisableSync: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sp.Close()
+
+	if err := sp.Append(makeSamples(1, 2)); err != nil {
+		t.Fatalf("Append(1): %v", err)
+	}
+	if err := sp.Append(makeSamples(2, 2)); err != nil {
+		t.Fatalf("Append(2): %v", err)
+	}
+
+	// Simulate readSegID pointing to an unknown segment and verify fallback to segments[0].
+	sp.mu.Lock()
+	sp.readSegID = 999
+	sp.readOffset = 0
+	b, hasData, err := sp.readNextLocked()
+	sp.mu.Unlock()
+	if err != nil || !hasData || b.Samples[0].Value != 100 {
+		t.Fatalf("readNextLocked fallback = (%+v, %v, %v), want batch 100", b, hasData, err)
+	}
+
+	// Simulate sealed segment[0] already fully read (readOffset >= seg.size) -> auto-drop front segment.
+	sp.mu.Lock()
+	sp.readSegID = sp.segments[0].id
+	sp.readOffset = sp.segments[0].size
+	b2, hasData2, err := sp.readNextLocked()
+	sp.mu.Unlock()
+	if err != nil || !hasData2 || b2.Samples[0].Value != 200 {
+		t.Fatalf("readNextLocked sealed drop = (%+v, %v, %v), want batch 200", b2, hasData2, err)
+	}
+
+	// Exercise readRecordFromFile boundary guards against truncated/oversized seg.size metadata.
+	f, err := os.Open(sp.segments[0].path)
+	if err != nil {
+		t.Fatalf("Open segment: %v", err)
+	}
+	sp.mu.Lock()
+	sp.readOffset = 10
+	_, adv1, ok1, err1 := sp.readRecordFromFile(f, segmentMeta{id: sp.segments[0].id, path: sp.segments[0].path, size: 15})
+	sp.readOffset = 0
+	_, adv2, ok2, err2 := sp.readRecordFromFile(f, segmentMeta{id: sp.segments[0].id, path: sp.segments[0].path, size: recordHeaderSize + 1})
+	sp.mu.Unlock()
+	_ = f.Close()
+	if err1 != nil || !adv1 || ok1 {
+		t.Errorf("short-header guard = (%v, %v, %v), want (true, false, nil)", adv1, ok1, err1)
+	}
+	if err2 != nil || !adv2 || ok2 {
+		t.Errorf("oversized-payload guard = (%v, %v, %v), want (true, false, nil)", adv2, ok2, err2)
+	}
+
+	// Empty segments slice returns no data cleanly.
+	sp.mu.Lock()
+	savedSegs := sp.segments
+	sp.segments = nil
+	_, hasEmpty, errEmpty := sp.readNextLocked()
+	sp.segments = savedSegs
+	sp.mu.Unlock()
+	if errEmpty != nil || hasEmpty {
+		t.Errorf("empty segments readNextLocked = (%v, %v), want (false, nil)", hasEmpty, errEmpty)
+	}
 }

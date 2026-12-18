@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -498,4 +499,40 @@ func TestCollectAndPersistAndDeliveryLoopEdgeCases(t *testing.T) {
 	if err := runWithArgs(context.Background(), []string{"-config", cfgPath}, io.Discard, io.Discard); err == nil {
 		t.Fatal("expected runWithArgs error when spool_dir is a file")
 	}
+	if err := runWithArgs(context.Background(), []string{"-h"}, io.Discard, io.Discard); !errors.Is(err, flag.ErrHelp) {
+		t.Errorf("runWithArgs(-h) = %v, want flag.ErrHelp", err)
+	}
+
+	// runDeliveryLoop logs Ack error cleanly if spool closes during Send.
+	sp3, err := spool.Open(spool.Options{Dir: t.TempDir(), MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("spool.Open(3): %v", err)
+	}
+	if err := sp3.Append([]collector.Sample{sample}); err != nil {
+		t.Fatalf("sp3.Append: %v", err)
+	}
+	loopCtx3, cancelLoop3 := context.WithCancel(context.Background())
+	runDeliveryLoop(loopCtx3, sp3, closeSpoolSender{sp: sp3, err: nil, cancel: cancelLoop3}, 10*time.Millisecond, logger)
+
+	sp4, err := spool.Open(spool.Options{Dir: t.TempDir(), MaxBytes: 1024 * 1024, DisableSync: true})
+	if err != nil {
+		t.Fatalf("spool.Open(4): %v", err)
+	}
+	if err := sp4.Append([]collector.Sample{sample}); err != nil {
+		t.Fatalf("sp4.Append: %v", err)
+	}
+	loopCtx4, cancelLoop4 := context.WithCancel(context.Background())
+	runDeliveryLoop(loopCtx4, sp4, closeSpoolSender{sp: sp4, err: sender.ErrPermanent, cancel: cancelLoop4}, 10*time.Millisecond, logger)
+}
+
+type closeSpoolSender struct {
+	sp     *spool.DiskSpool
+	err    error
+	cancel context.CancelFunc
+}
+
+func (s closeSpoolSender) Send(context.Context, []collector.Sample) error {
+	_ = s.sp.Close()
+	s.cancel()
+	return s.err
 }
