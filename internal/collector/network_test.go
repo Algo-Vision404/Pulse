@@ -78,6 +78,13 @@ func TestNetworkCollectorErrors(t *testing.T) {
 			}
 		})
 	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cCanceled := NewNetworkCollector("node-01")
+	if _, err := cCanceled.Collect(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Collect(canceled) = %v, want context.Canceled", err)
+	}
 }
 
 func TestNetworkCollectorLiveGopsutil(t *testing.T) {

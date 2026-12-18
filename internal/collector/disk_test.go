@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"testing"
 
 	"github.com/shirou/gopsutil/v4/disk"
@@ -18,6 +19,12 @@ func TestDiskCollectorCollect(t *testing.T) {
 			{Device: "/dev/sda1", Mountpoint: "/", Fstype: "ext4"},
 			// Duplicate mountpoint should be ignored.
 			{Device: "/dev/sda1", Mountpoint: "/", Fstype: "ext4"},
+			// Empty mountpoint should be skipped.
+			{Device: "/dev/none", Mountpoint: "  ", Fstype: "ext4"},
+			// Zero-capacity mountpoint should be skipped.
+			{Device: "/dev/zero", Mountpoint: "/mnt/zero", Fstype: "ext4"},
+			// NaN UsedPercent mountpoint should be skipped.
+			{Device: "/dev/nan", Mountpoint: "/mnt/nan", Fstype: "ext4"},
 			// Pseudo filesystem should be skipped.
 			{Device: "/dev/loop0", Mountpoint: "/snap/core/1", Fstype: "squashfs"},
 			// Unreadable mountpoint should be skipped without failing healthy mounts.
@@ -37,6 +44,10 @@ func TestDiskCollectorCollect(t *testing.T) {
 			}, nil
 		case "/mnt/cdrom":
 			return nil, errors.New("device not ready")
+		case "/mnt/zero":
+			return &disk.UsageStat{Path: "/mnt/zero", Total: 0}, nil
+		case "/mnt/nan":
+			return &disk.UsageStat{Path: "/mnt/nan", Total: 100, UsedPercent: math.NaN()}, nil
 		default:
 			t.Fatalf("unexpected usage lookup for %q", path)
 			return nil, nil
@@ -132,6 +143,27 @@ func TestDiskCollectorErrors(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cCanceled := NewDiskCollector("node-01", nil)
+	if _, err := cCanceled.Collect(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Collect(canceled) = %v, want context.Canceled", err)
+	}
+
+	loopCtx, cancelLoop := context.WithCancel(context.Background())
+	cMidCanceled := NewDiskCollectorWithFuncs(
+		"node-01",
+		func(context.Context, bool) ([]disk.PartitionStat, error) {
+			cancelLoop()
+			return []disk.PartitionStat{{Device: "/dev/sda1", Mountpoint: "/", Fstype: "ext4"}}, nil
+		},
+		disk.UsageWithContext,
+		nil,
+	)
+	if _, err := cMidCanceled.Collect(loopCtx); !errors.Is(err, context.Canceled) {
+		t.Errorf("Collect(mid-canceled) = %v, want context.Canceled", err)
 	}
 }
 

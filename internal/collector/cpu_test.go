@@ -134,7 +134,11 @@ func TestCPUCollectorLiveGopsutil(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	c := NewCPUCollector("test-host", 100*time.Millisecond)
+	c := NewCPUCollector("test-host", 0)
+	if c.sampleInterval != defaultCPUSampleInterval {
+		t.Errorf("default sampleInterval = %s, want %s", c.sampleInterval, defaultCPUSampleInterval)
+	}
+	c.sampleInterval = 100 * time.Millisecond
 	samples, err := c.Collect(ctx)
 	if err != nil {
 		t.Fatalf("live CPU collection failed: %v", err)

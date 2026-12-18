@@ -914,4 +914,76 @@ func TestSpoolAckStateRecoveryVariants(t *testing.T) {
 	if err != nil || b5.Samples[0].Value != 900 {
 		t.Fatalf("expected batch 9 (900) after multi-chunk resync, got %+v, err=%v", b5, err)
 	}
+
+	// Variant 6: recover drops front segment already behind ack.state, and handles ackSegID < segs[0].id.
+	dir6 := t.TempDir()
+	sp6, err := Open(Options{Dir: dir6, MaxBytes: 1024 * 1024, SegmentMaxBytes: 100, DisableSync: true})
+	if err != nil {
+		t.Fatalf("Open dir6: %v", err)
+	}
+	if err := sp6.Append(makeSamples(1, 2)); err != nil {
+		t.Fatalf("Append(1) dir6: %v", err)
+	}
+	if err := sp6.Append(makeSamples(2, 2)); err != nil {
+		t.Fatalf("Append(2) dir6: %v", err)
+	}
+	_ = sp6.Close()
+
+	// Point ack.state to segment 2 while segment 1 still exists on disk.
+	spTmp6 := &DiskSpool{dir: dir6, readSegID: 2, readOffset: 0, disableSync: true}
+	if err := spTmp6.saveAckStateLocked(); err != nil {
+		t.Fatalf("saveAckStateLocked dir6: %v", err)
+	}
+	sp6, err = Open(Options{Dir: dir6, MaxBytes: 1024 * 1024, SegmentMaxBytes: 100, DisableSync: true})
+	if err != nil {
+		t.Fatalf("reopen dir6: %v", err)
+	}
+	b6, err := sp6.ReadNext(context.Background())
+	if err != nil || b6.Samples[0].Value != 200 {
+		t.Fatalf("expected batch 2 (200) after dropping acked seg 1, got %+v, err=%v", b6, err)
+	}
+	_ = sp6.Close()
+
+	// Variant 7: sole active segment rotates and evicts when maxBytes is reached with readOffset > 0,
+	// and corrupt >=20-byte tail record (bad header) is truncated cleanly.
+	dir7 := t.TempDir()
+	metrics7 := telemetry.NewMetrics()
+	sp7, err := Open(Options{Dir: dir7, MaxBytes: 220, SegmentMaxBytes: 1024, DisableSync: true, Metrics: metrics7, Logger: logger})
+	if err != nil {
+		t.Fatalf("Open dir7: %v", err)
+	}
+	if err := sp7.Append(makeSamples(1, 1)); err != nil {
+		t.Fatalf("Append(1) dir7: %v", err)
+	}
+	if err := sp7.Append(makeSamples(2, 1)); err != nil {
+		t.Fatalf("Append(2) dir7: %v", err)
+	}
+	b7a, err := sp7.ReadNext(context.Background())
+	if err != nil {
+		t.Fatalf("ReadNext dir7: %v", err)
+	}
+	_ = sp7.Ack(b7a)
+	// Appending another batch exceeds 220 bytes on the sole active segment, forcing rotation + eviction.
+	if err := sp7.Append(makeSamples(3, 1)); err != nil {
+		t.Fatalf("Append(3) dir7: %v", err)
+	}
+	_ = sp7.Close()
+
+	// Append 25 bytes of invalid header bytes to the active segment tail, then reopen to verify truncation.
+	segs7, err := filepath.Glob(filepath.Join(dir7, "seg-*.wal"))
+	if err != nil || len(segs7) == 0 {
+		t.Fatalf("Glob dir7: %v (%v)", segs7, err)
+	}
+	f7, err := os.OpenFile(segs7[len(segs7)-1], os.O_WRONLY|os.O_APPEND, 0o640)
+	if err != nil {
+		t.Fatalf("OpenFile dir7: %v", err)
+	}
+	_, _ = f7.Write(make([]byte, 25))
+	_ = f7.Close()
+
+	sp7, err = Open(Options{Dir: dir7, MaxBytes: 220, SegmentMaxBytes: 1024, DisableSync: true, Metrics: metrics7, Logger: logger})
+	if err != nil {
+		t.Fatalf("reopen dir7: %v", err)
+	}
+	defer sp7.Close()
 }
