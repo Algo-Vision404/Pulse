@@ -1169,3 +1169,32 @@ func TestSpoolReadNextAndReadRecordGuards(t *testing.T) {
 		t.Errorf("corrupt-no-next readRecordFromFile = (%v, %v, %v), want (true, false, nil)", advBad, okBad, errBad)
 	}
 }
+
+func TestSpoolRotateWithSyncEnabled(t *testing.T) {
+	dir := t.TempDir()
+	sp, err := Open(Options{
+		Dir:             dir,
+		MaxBytes:        1024 * 1024,
+		SegmentMaxBytes: 100,
+		DisableSync:     false,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer sp.Close()
+
+	if err := sp.Append(makeSamples(1, 2)); err != nil {
+		t.Fatalf("Append(1): %v", err)
+	}
+	if err := sp.Append(makeSamples(2, 2)); err != nil {
+		t.Fatalf("Append(2): %v", err)
+	}
+
+	segs, err := filepath.Glob(filepath.Join(dir, "seg-*.wal"))
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(segs) != 2 {
+		t.Errorf("segment count = %d, want 2 after sync-enabled rotation", len(segs))
+	}
+}
